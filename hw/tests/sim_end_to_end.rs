@@ -536,7 +536,7 @@ fn ga102_570_144_abi_encoders_and_sig_selection() {
     assert_eq!(u64::from_le_bytes(meta[0x98..0xa0].try_into().unwrap()), layout.frts_offset);
     assert_eq!(meta[0xf1], 1); // CLOCK_BOOST
 
-    // 4. LibOS args, GSP args, FRTS/SB cmds, GspSystemInfo (928 B), Registry (1344 B)
+    // 4. LibOS args, GSP args, FRTS/SB cmds, GspSystemInfo (928 B), Registry (1396 B)
     let mut libos = [0u8; 4096];
     encode_libos_args(0x1000, 0x2000, 0x3000, &mut libos).unwrap();
     assert_eq!(u64::from_le_bytes(libos[0..8].try_into().unwrap()), 0x004c_4f47_494e_4954);
@@ -584,8 +584,8 @@ fn ga102_570_144_abi_encoders_and_sig_selection() {
     let mut reg = [0u8; DEFAULT_REGISTRY_SIZE];
     let n_reg = encode_default_registry(&mut reg).unwrap();
     assert_eq!(n_reg, DEFAULT_REGISTRY_SIZE);
-    assert_eq!(u32::from_le_bytes(reg[0..4].try_into().unwrap()), 1344);
-    assert_eq!(u32::from_le_bytes(reg[4..8].try_into().unwrap()), 36);
+    assert_eq!(u32::from_le_bytes(reg[0..4].try_into().unwrap()), 1396);
+    assert_eq!(u32::from_le_bytes(reg[4..8].try_into().unwrap()), 37);
 }
 
 #[test]

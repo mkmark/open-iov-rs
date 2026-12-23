@@ -869,6 +869,10 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 				return;
 			host_tok = 0x40000000u | (raw_rl << 16) | (host_tok & 0xfffu);
 			need_rl_policy = true;
+		} else if (!(host_tok >> 16) && mdev_ga10x_chan_runlist(m, ch, &raw_rl) && raw_rl) {
+			/* GA10x and AD10x tokens come without the runlist, too. */
+			host_tok |= raw_rl << 16;
+			need_rl_policy = true;
 		}
 
 		guest_tok = vgpu_rpc_guest_work_token_v1(ch->flags, host_tok);
@@ -2390,6 +2394,10 @@ static uint32_t mdev_rpc_bind_work_tok_cb(void *vctx, uint32_t hc, uint32_t ho,
 				    !mdev_gb202_eng_to_runlist(ch->eng_type, ch->has_gr_obj, &raw_rl))
 					break;
 				host_tok = 0x40000000u | (raw_rl << 16) | (host_tok & 0xfffu);
+				need_rl_policy = true;
+			} else if (!(host_tok >> 16) &&
+				   mdev_ga10x_chan_runlist(m, ch, &raw_rl) && raw_rl) {
+				host_tok |= raw_rl << 16;
 				need_rl_policy = true;
 			}
 			guest_tok = vgpu_rpc_guest_work_token_v1(ch->flags, host_tok);

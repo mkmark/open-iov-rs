@@ -1,6 +1,6 @@
 //! Exact GA102 (`570.144`) binary ABI encoders for `GspFwWprMeta` (256 B),
 //! `LibosMemoryRegionInitArgument` (4 KiB), `GspArgumentsCached` (4 KiB),
-//! `GspSystemInfo` (fn 72, 928 B), and `PACKED_REGISTRY_TABLE` (fn 73, 1344 B).
+//! `GspSystemInfo` (fn 72, 928 B), and `PACKED_REGISTRY_TABLE` (fn 73, 1396 B).
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero panics, zero heap.
 
@@ -20,8 +20,8 @@ pub const WPR_META_SIZE: usize = 256;
 pub const GSP_SYSTEM_INFO_SIZE: usize = 928;
 
 /// Exact serialized byte size of the default `570.144` `SET_REGISTRY` (`fn 73`)
-/// payload (`1344` bytes = `8` hdr + `36 * 16` entries + `760` NUL-terminated names).
-pub const DEFAULT_REGISTRY_SIZE: usize = 1344;
+/// payload (`1396` bytes = `8` hdr + `37 * 16` entries + `796` NUL-terminated names).
+pub const DEFAULT_REGISTRY_SIZE: usize = 1396;
 
 /// Size of each LibOS log buffer (`LOGINIT` / `LOGRM`: 64 KiB = 16 pages).
 pub const LIBOS_LOG_BUFFER_SIZE: u64 = 0x10000;
@@ -471,7 +471,7 @@ pub fn encode_gb202_system_info(
 // ---------------------------------------------------------------------------
 
 /// Default `570.144` Linux driver registry profile + `RMDevidCheckIgnore = 1`.
-pub const DEFAULT_REGISTRY_ENTRIES: [(&str, u32); 36] = [
+pub const DEFAULT_REGISTRY_ENTRIES: [(&str, u32); 37] = [
     ("ResmanDebugLevel", 0xffff_ffff),
     ("RmLogonRC", 0x0000_0001),
     ("ModifyDeviceFiles", 0x0000_0001),
@@ -508,6 +508,10 @@ pub const DEFAULT_REGISTRY_ENTRIES: [(&str, u32); 36] = [
     ("CreateImexChannel0", 0x0000_0000),
     ("GrdmaPciTopoCheckOverride", 0x0000_0000),
     ("RMDevidCheckIgnore", 0x0000_0001),
+    // One channel ID space per runlist, as R620 guest drivers number their
+    // channels. Older guests number them across all runlists, which also fits.
+    // Without effect on Turing, which has one channel RAM.
+    ("RMDebugOverridePerRunlistChannelRam", 0x0000_0001),
 ];
 
 /// Encodes a slice of `(name, dword_value)` entries into a `570.144`
@@ -576,7 +580,7 @@ pub fn encode_packed_registry(
     Ok(total_size)
 }
 
-/// Encodes the default `570.144` `SET_REGISTRY` (`fn 73`) payload (`1344` bytes).
+/// Encodes the default `570.144` `SET_REGISTRY` (`fn 73`) payload (`1396` bytes).
 pub fn encode_default_registry(out: &mut [u8]) -> Result<usize, HwError> {
     encode_packed_registry(&DEFAULT_REGISTRY_ENTRIES, out)
 }

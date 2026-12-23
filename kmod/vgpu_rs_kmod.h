@@ -189,6 +189,7 @@ struct vgpu_rs_dev {
 	u32 host_client;
 	u32 host_device;
 	u32 host_subdevice;
+	u8 eng_runlist[64]; /* by NV2080_ENGINE_TYPE, 0xff = unknown; GA10x/AD10x only */
 	u64 fb_bytes;
 	u64 usable_base;
 	u64 usable_size;

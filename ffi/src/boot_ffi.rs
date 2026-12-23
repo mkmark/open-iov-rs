@@ -778,7 +778,7 @@ pub unsafe extern "C" fn vgpu_wpr_encode_system_info(
     }
 }
 
-/// Encodes the default 1344-byte `570.144` `SET_REGISTRY` (`fn 73`) table into
+/// Encodes the default 1396-byte `570.144` `SET_REGISTRY` (`fn 73`) table into
 /// `out[..out_cap]`.
 ///
 /// # Safety

@@ -705,6 +705,8 @@ struct vgpu_r620_record {
 int32_t vgpu_r620_parse_args(const uint8_t *buf, size_t len, struct vgpu_r620_queue_args *out);
 int32_t vgpu_r620_encode_tx_header(uint32_t size, uint32_t entry_off, uint8_t *out);
 int32_t vgpu_r620_decode_record(const uint8_t *buf, size_t len, struct vgpu_r620_record *out);
+/* NV2080_ENGINE_TYPE to runlist (0xff = none) from FIFO_GET_DEVICE_INFO_TABLE */
+uint32_t vgpu_engine_runlists(const uint8_t *params, size_t len, uint8_t map[64]);
 size_t  vgpu_r620_request_len(uint32_t function, const uint8_t *first, size_t len);
 int32_t vgpu_r620_request(uint32_t function, uint8_t *guest, size_t len,
                           uint8_t *out, size_t cap, size_t *out_len);

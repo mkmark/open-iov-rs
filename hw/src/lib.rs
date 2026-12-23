@@ -9,6 +9,7 @@
 #![allow(clippy::doc_markdown, clippy::missing_errors_doc)]
 
 pub mod chip;
+pub mod engine_info;
 pub mod fw;
 pub mod ga102;
 pub mod gb10;

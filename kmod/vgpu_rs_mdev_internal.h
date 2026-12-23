@@ -1058,6 +1058,19 @@ static inline u32 mdev_msix_cap_off(const struct vgpu_rs_mdev *m)
 
 extern bool vgpu_gb202_bar1_ept;
 
+/* Runlist of a GA10x/AD10x channel; false if the engine table does not name it. */
+static inline bool mdev_ga10x_chan_runlist(const struct vgpu_rs_mdev *m,
+					   const struct vgpu_guest_chan *ch, u32 *out_rl)
+{
+	u32 eng = ch->eng_type ? ch->eng_type : 1u; /* NULL runs on GR0 */
+
+	if (mdev_is_v3(m) || eng >= ARRAY_SIZE(m->parent->eng_runlist) ||
+	    m->parent->eng_runlist[eng] == 0xffu)
+		return false;
+	*out_rl = m->parent->eng_runlist[eng];
+	return true;
+}
+
 static inline bool mdev_gb202_eng_to_runlist(u32 eng_type, bool allow_null_gr0,
 					     u32 *out_rl)
 {

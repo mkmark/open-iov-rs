@@ -1310,6 +1310,42 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 	return rc;
 }
 
+/* Read which runlist serves which engine (NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE). */
+static void vgpu_rs_read_engine_runlists(struct vgpu_rs_dev *d)
+{
+	const size_t params = 12u + 32u * 100u, len = 24u + params;
+	u8 *req, *rsp;
+	u32 res = 0, found = 0;
+	size_t rlen = 0;
+	int rc = -ENOMEM;
+
+	memset(d->eng_runlist, 0xff, sizeof(d->eng_runlist));
+	if (d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090 &&
+	    d->chip.profile_id != VGPU_PROFILE_AD102_RTX4090)
+		return;
+	req = kzalloc(len, GFP_KERNEL);
+	rsp = kzalloc(len, GFP_KERNEL);
+	if (req && rsp) {
+		put_unaligned_le32(d->static_info.h_internal_client, req + 0);
+		put_unaligned_le32(d->static_info.h_internal_subdevice, req + 4);
+		put_unaligned_le32(0x20801112u, req + 8);
+		put_unaligned_le32((u32)params, req + 16);
+		rc = vgpu_rs_host_raw_rpc(d, 76u, req, len, &res, rsp, len, &rlen);
+		if (rc == VGPU_OK && !res && rlen == len && !get_unaligned_le32(rsp + 12))
+			found = vgpu_engine_runlists(rsp + 24, params, d->eng_runlist);
+	}
+	if (found)
+		pr_info("vgpu_rs: %u engines on runlists: GR0=%d CE2=%d CE3=%d NVDEC0=%d NVENC0=%d\n",
+			found, (s8)d->eng_runlist[0x01], (s8)d->eng_runlist[0x0b],
+			(s8)d->eng_runlist[0x0c], (s8)d->eng_runlist[0x13],
+			(s8)d->eng_runlist[0x1b]);
+	else
+		pr_warn("vgpu_rs: no engine table (rc=%d rpc=0x%x); R620 guests will not work\n",
+			rc, res);
+	kfree(req);
+	kfree(rsp);
+}
+
 /* NV2080_CTRL_CMD_PERF_BOOST: CMD_BOOST_TO_MAX without a time limit, or CMD_CLEAR */
 static void vgpu_rs_perf_boost(struct vgpu_rs_dev *d, bool on)
 {
@@ -1616,6 +1652,7 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	d->host_client = 0xc1d00001u;
 	d->host_device = 0x00800001u;
 	d->host_subdevice = 0x20800001u;
+	vgpu_rs_read_engine_runlists(d);
 
 	if (d->chip.memory_model == VGPU_MEM_MODEL_UNIFIED_0FB) {
 		d->fb_bytes = 0;

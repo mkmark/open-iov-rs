@@ -493,6 +493,13 @@ static int mdev_bind_doorbell_token(struct vgpu_rs_mdev *m, u32 guest_tok, u32 *
 				if (!mdev_gb202_eng_to_runlist(ch->eng_type, ch->has_gr_obj, &eng_rl) ||
 				    req_runlist != eng_rl)
 					continue;
+			} else {
+				/* Same for GA10x and AD10x, where the firmware table names the
+				 * runlist: another channel may have this ID on another runlist. */
+				u32 eng_rl = 0u;
+
+				if (mdev_ga10x_chan_runlist(m, ch, &eng_rl) && req_runlist != eng_rl)
+					continue;
 			}
 			/* Strict Verus-proved profile-gated per-engine hardware runlist allowlist (Astra C4). */
 			rl_ok = (vgpu_profile_engine_runlist_v1(

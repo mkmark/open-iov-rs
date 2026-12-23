@@ -935,3 +935,21 @@ pub extern "C" fn vgpu_profile_alloc_kind_v1(profile_id: u32, hcls: u32) -> u32 
         _ => 0,
     }
 }
+
+/// Fills `map[0..64]` (`NV2080_ENGINE_TYPE` to runlist, `0xff` = none) from the
+/// parameters of a `FIFO_GET_DEVICE_INFO_TABLE` reply. Returns the number of
+/// engines found.
+///
+/// # Safety
+/// `params` must be valid for reads of `len` bytes, `map` for writes of 64 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_engine_runlists(params: *const u8, len: usize, map: *mut u8) -> u32 {
+    if params.is_null() || map.is_null() || len > vgpu_hw::engine_info::DEVICE_INFO_PARAMS {
+        return 0;
+    }
+    // SAFETY: caller guarantees `len` readable bytes.
+    let params = unsafe { core::slice::from_raw_parts(params, len) };
+    // SAFETY: caller guarantees 64 writable bytes; the array has alignment 1.
+    let map = unsafe { &mut *map.cast::<[u8; 64]>() };
+    u32::try_from(vgpu_hw::engine_info::engine_runlists(params, map)).unwrap_or(0)
+}

@@ -95,7 +95,7 @@ SYMS := \
 	vgpu_ce_shadow_build_restore_pb_v1 \
 	vgpu_mdev_handle_rpc_v2 vgpu_rpc_guest_work_token_v1 \
 	vgpu_r620_parse_args vgpu_r620_encode_tx_header \
-	vgpu_r620_decode_record vgpu_r620_request_len vgpu_r620_request \
+	vgpu_engine_runlists vgpu_r620_decode_record vgpu_r620_request_len vgpu_r620_request \
 	vgpu_r620_reply vgpu_r620_encode_rpc vgpu_r620_encode_gmcapi_reply \
 	vgpu_profile_is_tracked_alloc_v1 vgpu_profile_alloc_kind_v1 \
 	vgpu_pci_candidate_v1 vgpu_chip_detect_v1 vgpu_chip_fw_paths_v1 \
@@ -159,7 +159,7 @@ TCB_SYMS := \
 	vgpu_ce_shadow_build_restore_pb_v1 \
 	vgpu_mdev_handle_rpc_v2 vgpu_rpc_guest_work_token_v1 \
 	vgpu_r620_parse_args vgpu_r620_encode_tx_header \
-	vgpu_r620_decode_record vgpu_r620_request_len vgpu_r620_request \
+	vgpu_engine_runlists vgpu_r620_decode_record vgpu_r620_request_len vgpu_r620_request \
 	vgpu_r620_reply vgpu_r620_encode_rpc vgpu_r620_encode_gmcapi_reply \
 	vgpu_profile_is_tracked_alloc_v1 vgpu_profile_alloc_kind_v1 \
 	vgpu_pci_candidate_v1 vgpu_chip_detect_v1 vgpu_chip_fw_paths_v1
