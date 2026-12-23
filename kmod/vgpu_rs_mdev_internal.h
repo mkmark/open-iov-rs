@@ -158,6 +158,9 @@ struct gsprm_tx_hdr {
 	u32 entry_off;
 };
 
+#define VGPU_CE_GPE_CHUNK  64u
+#define VGPU_CE_PB_MEMO_DW 64u
+
 struct vgpu_mdev_type_desc {
 	struct mdev_type mtype;
 	u64 vram_bytes;
@@ -330,6 +333,8 @@ struct vgpu_rs_mdev {
 	bool in_mdev_list;
 	u32 *ce_orig_scratch; /* reusable under chan_lock; avoids alloc on clean PBs (Astra R4) */
 	size_t ce_orig_scratch_dw;
+	u32 ce_gpe_buf[VGPU_CE_GPE_CHUNK * 2u]; /* chan_lock: GPFIFO entries read ahead by the CE scan */
+	u32 ce_pb_memo[VGPU_CE_PB_MEMO_DW];     /* chan_lock: last small pushbuffer of the running scan */
 	u64 rpc_count;
 	u8 *rpc_req_buf;
 	u8 *rpc_tx_host_buf;

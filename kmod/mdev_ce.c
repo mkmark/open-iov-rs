@@ -1334,21 +1334,37 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	scan_ops.stage_precopy_va = mdev_ce_stage_va_cb;
 	scan_ops.stage_precopy_fill = mdev_ce_stage_fill_cb;
 
+	lockdep_assert_held(&m->chan_lock);
 	cur = ch->last_gp_put;
 	{
 		u64 batch_pb_ext_base = ch->gp_pb_ext_base;
+		u32 gpe_pos = 0u, gpe_cnt = 0u;
+		u64 memo_va = 0ULL;
+		u32 memo_dw = 0u;
 
 	while (cur != gp_put && steps < entries && ok_all) {
 		u32 gpe[2] = { 0, 0 };
 		u64 pb_va;
 		u32 dw;
 
-		if (mdev_ce_rw_va(m, ch, ch->gp_offset + (u64)cur * 8ULL, gpe, 8, false)) {
-			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: gpe read va=0x%llx cur=%u\n",
-					    m->vm_id, ch->gp_offset + (u64)cur * 8ULL, cur);
-			ok_all = false;
-			break;
+		/* Windows pads its GPFIFO with hundreds of entries per doorbell, so
+		 * read the published entries in chunks (never across the ring end). */
+		if (gpe_pos == gpe_cnt) {
+			u32 avail = (gp_put > cur) ? (gp_put - cur) : (entries - cur);
+
+			gpe_cnt = min_t(u32, avail, VGPU_CE_GPE_CHUNK);
+			gpe_pos = 0u;
+			if (mdev_ce_rw_va(m, ch, ch->gp_offset + (u64)cur * 8ULL,
+					  m->ce_gpe_buf, (size_t)gpe_cnt * 8u, false)) {
+				pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: gpe read va=0x%llx cur=%u\n",
+						    m->vm_id, ch->gp_offset + (u64)cur * 8ULL, cur);
+				ok_all = false;
+				break;
+			}
 		}
+		gpe[0] = m->ce_gpe_buf[gpe_pos * 2u];
+		gpe[1] = m->ce_gpe_buf[gpe_pos * 2u + 1u];
+		gpe_pos++;
 		if (vgpu_ce_batch_carry_skip_v1(m->ce_batch_state) > 0u && (gpe[0] & 3u) != 0u) {
 			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: conditional GPE with carry_skip\n", m->vm_id);
 			ok_all = false;
@@ -1390,13 +1406,22 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 				}
 				pb_heap = true;
 			}
-			if (mdev_ce_rw_va(m, ch, pb_va, pb, (size_t)dw * 4u, false)) {
+			/* The padding entries all name one small pushbuffer: read it once
+			 * per run. Every entry is still scanned. */
+			if (dw == memo_dw && pb_va == memo_va) {
+				memcpy(pb, m->ce_pb_memo, (size_t)dw * 4u);
+			} else if (mdev_ce_rw_va(m, ch, pb_va, pb, (size_t)dw * 4u, false)) {
 				pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: pb read va=0x%llx dw=%u\n",
 						    m->vm_id, pb_va, dw);
 				if (pb_heap)
 					kvfree(pb);
 				ok_all = false;
 				break;
+			} else if (dw <= VGPU_CE_PB_MEMO_DW) {
+				/* Taken before the scan, which may rewrite pb in place. */
+				memcpy(m->ce_pb_memo, pb, (size_t)dw * 4u);
+				memo_va = pb_va;
+				memo_dw = dw;
 			}
 			{
 				/* Reuse per-mdev scratch under chan_lock so clean pushbuffers avoid
