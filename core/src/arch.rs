@@ -492,11 +492,11 @@ pub open spec fn spec_profile_is_tracked_alloc_class(
 }
 
 /// Spec for profile-gated shadow `LAUNCH_DMA` bitfield validator.
-/// - GA102 / AD102 / TU102: exact `b8e7397` (`0xf1f0_0000` mask: bits 31:28, 24, 23:20 denied).
+/// - All: permit `SEMAPHORE_TYPE_RELEASE_CONDITIONAL_INTR_SEMAPHORE` (`4:3 = 3`, used by
+///   Vulkan timeline semaphores; target VA is validated against the shadow hole).
+/// - GA102 / AD102 / TU102: `0xf1f0_0000` mask (bits 31:28, 24, 23:20 denied).
 /// - GB202 / GB10: permits Hopper/Blackwell `NVC8B5_LAUNCH_DMA_MEMORY_SCRUB_ENABLE` (bit 23,
-///   `0x0080_0000`) and `SEMAPHORE_TYPE_RELEASE_CONDITIONAL_INTR_SEMAPHORE` (`4:3 = 3`,
-///   used by Vulkan timeline semaphores; target VA is validated against the shadow hole)
-///   while keeping bits 31:28, 24, 22:20 (`0xf170_0000`) and all other constraints enforced.
+///   `0x0080_0000`) while keeping bits 31:28, 24, 22:20 (`0xf170_0000`) and all other constraints enforced.
 pub open spec fn spec_profile_shadow_launch_dma_valid(
     profile: Option<SupportedProfile>,
     val: u32,
@@ -508,7 +508,6 @@ pub open spec fn spec_profile_shadow_launch_dma_valid(
             | SupportedProfile::Tu102Rtx2080Ti,
         ) => {
             (val & 3u32) <= 2u32
-                && ((val >> 3u32) & 3u32) <= 2u32
                 && ((val >> 5u32) & 3u32) <= 2u32
                 && (val & 0xf1f0_0000u32) == 0u32
                 && (((val >> 19u32) & 1u32) == 0u32
@@ -1087,7 +1086,6 @@ pub fn profile_shadow_launch_dma_valid(profile: Option<SupportedProfile>, val: u
         ) ==> (
             ok == (
                 (val & 3u32) <= 2u32
-                && ((val >> 3u32) & 3u32) <= 2u32
                 && ((val >> 5u32) & 3u32) <= 2u32
                 && (val & 0xf1f0_0000u32) == 0u32
                 && (((val >> 19u32) & 1u32) == 0u32

@@ -261,7 +261,7 @@ fn ga102_profile_matches_baseline_exhaustively_and_none_fails_closed() {
         0x0000_0182,
         0x0e00_0186, // FLUSH_TYPE | DISABLE_PLC | SEMAPHORE_PAYLOAD_SIZE
         0x0000_0003, // invalid DATA_TRANSFER_TYPE
-        0x0000_0018, // invalid SEMAPHORE_TYPE=3
+        0x0000_0018, // SEMAPHORE_TYPE=3 (CONDITIONAL_INTR, valid)
         0x0000_0060, // invalid INTERRUPT_TYPE=3
         0x0040_0000, // VPRMODE != 0
         0x1000_0000, // RESERVED_ERR_CODE != 0

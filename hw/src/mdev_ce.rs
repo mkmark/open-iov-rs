@@ -2496,12 +2496,12 @@ mod tests {
         assert!(ring_checked);
 
         // 13. LAUNCH_DMA bitfield decoding per NVIDIA 570.144 clc7b5.h (Astra PR #4 R3 #1):
-        //     - SEMAPHORE_TYPE[4:3]=3 (CONDITIONAL_INTR) -> REJECT
+        //     - SEMAPHORE_TYPE[4:3]=3 (CONDITIONAL_INTR, Vulkan timeline semaphores) -> ACCEPT
+        //       unless the semaphore lies in the shadow hole
         //     - INTERRUPT_TYPE[6:5]=3 (invalid) -> REJECT
         //     - VPRMODE[23:22]=1 -> REJECT
         //     - Valid FLUSH_TYPE[25] | DISABLE_PLC[26] | SEMAPHORE_PAYLOAD_SIZE[27] -> ACCEPT
         for &bad_launch in &[
-            (3u32 << 3) | (1u32 << 7) | (1u32 << 8) | 2u32,  // SEMAPHORE_TYPE = 3
             (3u32 << 5) | (1u32 << 7) | (1u32 << 8) | 2u32,  // INTERRUPT_TYPE = 3
             (1u32 << 22) | (1u32 << 7) | (1u32 << 8) | 2u32, // VPRMODE = VPR_VID2VID
             (1u32 << 24) | (1u32 << 7) | (1u32 << 8) | 2u32, // RESERVED_START_OF_COPY
@@ -2532,6 +2532,23 @@ mod tests {
                 valid_launch,
             ];
             assert!(ce_scan_pb_v1(&mut st_ok, &mut ops, &mut pb_ok).ok);
+        }
+        // Semaphore-only launch of the GA102 Vulkan driver (0x0800001c).
+        for (hi, lo, want) in [
+            (0x0000_0001u32, 0x0000_1000u32, true),
+            (
+                u32::try_from(vgpu_core::gmmu_ga102::SHADOW_VA_HOLE_BASE >> 32).unwrap_or(0),
+                u32::try_from(vgpu_core::gmmu_ga102::SHADOW_VA_HOLE_BASE & 0xffff_ffff).unwrap_or(0),
+                false,
+            ),
+        ] {
+            let mut st_s = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_s.is_shadowed = true;
+            let mut pb_s = [inc_hdr(4, 0x0240, 3), hi, lo, 1, inc_hdr(4, 0x0300, 1), 0x0800_001c];
+            assert_eq!(ce_scan_pb_v1(&mut st_s, &mut ops, &mut pb_s).ok, want);
+            if !want {
+                assert_eq!(st_s.fail_reason, CeFailReason::ShadowHoleBlocked);
+            }
         }
 
         // 14. Physical relocation updates persistent scanner regs to exact emitted

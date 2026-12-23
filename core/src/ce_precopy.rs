@@ -396,7 +396,8 @@ pub fn shadow_remap_is_const_only(val: u32, remap_comp: u32) -> (ok: bool)
 /// Validate `NVC7B5_LAUNCH_DMA` (`0x0300`) bitfields against NVIDIA 570.144
 /// `clc7b5.h` on shadowed physical-CE channels (Astra PR #4 Round-3 #1):
 /// - `DATA_TRANSFER_TYPE` (`[1:0]`): `0..=2` (`NONE | PIPELINED | NON_PIPELINED`; reject `3`)
-/// - `SEMAPHORE_TYPE` (`[4:3]`): `0..=2` (`NONE | ONE_WORD | FOUR_WORD`; reject `3 = CONDITIONAL_INTR`)
+/// - `SEMAPHORE_TYPE` (`[4:3]`): all four values are defined (`3 = CONDITIONAL_INTR`, used by Vulkan
+///   timeline semaphores); the caller checks the 16-byte target range against the shadow hole
 /// - `INTERRUPT_TYPE` (`[6:5]`): `0..=2` (`NONE | BLOCKING | NON_BLOCKING`; reject `3`)
 /// - When `SEMAPHORE_REDUCTION_ENABLE` (`[19]`) == 1, `SEMAPHORE_REDUCTION` (`[17:14]`)
 ///   must be a defined op (`0..=7 | 10..=12`; reject `INVALIDA..INVALIDE`)
@@ -407,7 +408,6 @@ pub fn shadow_launch_dma_valid(val: u32) -> (ok: bool)
     ensures
         ok == (
             (val & 3u32) <= 2u32
-            && ((val >> 3u32) & 3u32) <= 2u32
             && ((val >> 5u32) & 3u32) <= 2u32
             && (val & 0xf1f0_0000u32) == 0u32
             && (((val >> 19u32) & 1u32) == 0u32
@@ -417,9 +417,8 @@ pub fn shadow_launch_dma_valid(val: u32) -> (ok: bool)
         ),
 {
     let data_xfer = val & 3u32;
-    let sem_type = (val >> 3u32) & 3u32;
     let intr_type = (val >> 5u32) & 3u32;
-    if data_xfer > 2u32 || sem_type > 2u32 || intr_type > 2u32 {
+    if data_xfer > 2u32 || intr_type > 2u32 {
         return false;
     }
     if (val & 0xf1f0_0000u32) != 0u32 {
