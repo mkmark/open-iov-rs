@@ -670,6 +670,55 @@ int32_t vgpu_rpc_encode_reply(
 );
 
 /* -------------------------------------------------------------------------
+ * R620 and later guests: MSGQ 2.0 / MCTP v2 framing, GMCAPI, and translation
+ * of RPC payloads to and from the 570.144 layouts
+ * ------------------------------------------------------------------------- */
+
+#define VGPU_R620_FORWARD      0
+#define VGPU_R620_REPLY        1
+#define VGPU_R620_KIND_RPC     0u
+#define VGPU_R620_KIND_GMCAPI  1u
+#define VGPU_R620_ARGS_LEN     72u
+#define VGPU_R620_TX_HDR_LEN   32u
+#define VGPU_R620_MAX_PAYLOAD  65480u
+#define VGPU_R620_GMCAPI_GSP_INIT    0x00010001u
+#define VGPU_R620_GMCAPI_GSP_SUSPEND 0x00010004u
+
+struct vgpu_r620_queue_args {
+    uint64_t shared_mem_pa;
+    uint64_t cmd_queue_off;
+    uint64_t stat_queue_off;
+    uint32_t pte_count;
+    uint32_t pad0;
+};
+
+struct vgpu_r620_record {
+    uint32_t kind;
+    uint32_t elem_count;
+    uint32_t function;
+    uint32_t rpc_seq;
+    uint32_t payload_off;
+    uint32_t payload_len;
+};
+
+/* -ENOENT: not an R620 guest; -EOPNOTSUPP: R620 with an unsupported framing. */
+int32_t vgpu_r620_parse_args(const uint8_t *buf, size_t len, struct vgpu_r620_queue_args *out);
+int32_t vgpu_r620_encode_tx_header(uint32_t size, uint32_t entry_off, uint8_t *out);
+int32_t vgpu_r620_decode_record(const uint8_t *buf, size_t len, struct vgpu_r620_record *out);
+size_t  vgpu_r620_request_len(uint32_t function, const uint8_t *first, size_t len);
+int32_t vgpu_r620_request(uint32_t function, uint8_t *guest, size_t len,
+                          uint8_t *out, size_t cap, size_t *out_len);
+int32_t vgpu_r620_reply(uint32_t function, const uint8_t *guest, size_t guest_len,
+                        const uint8_t *fw, size_t fw_len,
+                        uint8_t *out, size_t cap, size_t *out_len);
+int32_t vgpu_r620_encode_rpc(uint32_t function, uint32_t rpc_result, uint32_t rpc_seq,
+                             const uint8_t *payload, size_t len,
+                             uint8_t *out, size_t cap, size_t *out_total);
+int32_t vgpu_r620_encode_gmcapi_reply(const uint8_t *req, size_t req_len, uint32_t status,
+                                      const uint8_t *static_info, size_t static_info_len,
+                                      uint8_t *out, size_t cap, size_t *out_total);
+
+/* -------------------------------------------------------------------------
  * Phase 1-2 C-TCB shrink exports: ReleaseMachine, Ticketed Doorbell Commit,
  * Per-Submission Pending CE Fence Queue, BAR1 Sync Epochs, ReBAR Geometry
  * ------------------------------------------------------------------------- */

@@ -50,6 +50,155 @@ static int guest_q_rw(struct vgpu_rs_mdev *m, u64 q_off, void *buf,
 	return 0;
 }
 
+static u32 r620_reg_read(struct vgpu_rs_mdev *m, u32 off)
+{
+	unsigned long flags;
+	u32 val = 0;
+
+	spin_lock_irqsave(&m->bar0_lock, flags);
+	(void)vgpu_guest_bar0_read32(m->bar0_model, off, 0ULL, &val);
+	spin_unlock_irqrestore(&m->bar0_lock, flags);
+	return val;
+}
+
+static void r620_reg_write(struct vgpu_rs_mdev *m, u32 off, u32 val)
+{
+	struct vgpu_guest_trap_action act;
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->bar0_lock, flags);
+	(void)vgpu_guest_bar0_write32(m->bar0_model, off, val, &act);
+	spin_unlock_irqrestore(&m->bar0_lock, flags);
+}
+
+static void guest_raise_gsp_irq(struct vgpu_rs_mdev *m)
+{
+	unsigned long flags;
+
+	/* Raise GSP event IRQ (vector 155) + signal MSI-X */
+	spin_lock_irqsave(&m->bar0_lock, flags);
+	vgpu_guest_bar0_raise_gsp_irq(m->bar0_model);
+	spin_unlock_irqrestore(&m->bar0_lock, flags);
+	mdev_inject_irq(m, 0);
+}
+
+static bool guest_status_wait_ok(struct vgpu_rs_mdev *m)
+{
+	return !kthread_should_stop() && READ_ONCE(m->queue_linked) &&
+	       READ_ONCE(m->reset_req_gen) <= READ_ONCE(m->reset_done_gen);
+}
+
+/* Put the encoded record in rpc_frame_buf on an R620 status queue. */
+static int r620_publish(struct vgpu_rs_mdev *m, size_t total_len)
+{
+	u32 elem_count = (u32)(total_len / GSPRM_ELEM_SIZE);
+	u32 tries, i;
+	bool has_space = false;
+
+	if (!elem_count || elem_count > m->q_stat_mc)
+		return -EMSGSIZE;
+	for (tries = 0; tries < 2000u && guest_status_wait_ok(m); tries++) {
+		u32 used = m->q_stat_wp - r620_reg_read(m, R620_REG_STATQ_READ);
+
+		if (used > m->q_stat_mc)
+			return -EINVAL;
+		if (m->q_stat_mc - used >= elem_count) {
+			has_space = true;
+			break;
+		}
+		usleep_range(500, 1000);
+	}
+	if (!has_space) {
+		pr_warn_ratelimited("vgpu_rs[vm%u]: status queue full (need=%u mc=%u)\n",
+				    m->vm_id, elem_count, m->q_stat_mc);
+		return -ENOSPC;
+	}
+	for (i = 0; i < elem_count; i++) {
+		u32 slot = (m->q_stat_wp + i) % m->q_stat_mc;
+		int rc = guest_q_rw(m, m->q_stat_off + m->q_entry_off +
+				    (u64)slot * GSPRM_ELEM_SIZE,
+				    m->rpc_frame_buf + (size_t)i * GSPRM_ELEM_SIZE,
+				    GSPRM_ELEM_SIZE, true);
+		if (rc)
+			return rc;
+	}
+	/* The guest must see the elements before the counter. */
+	smp_wmb();
+	m->q_stat_wp += elem_count;
+	r620_reg_write(m, R620_REG_STATQ_WRITE, m->q_stat_wp);
+	guest_raise_gsp_irq(m);
+	return 0;
+}
+
+/* Send a payload in the guest's layout, with continuation records if needed. */
+static int r620_send(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_result, u32 rpc_seq,
+		     const u8 *payload, size_t len)
+{
+	size_t off = 0;
+
+	do {
+		size_t chunk = min_t(size_t, len - off, VGPU_R620_MAX_PAYLOAD);
+		size_t total = 0;
+		int rc = vgpu_r620_encode_rpc(off ? RPC_FN_CONTINUATION : fn, rpc_result,
+					      rpc_seq, payload + off, chunk,
+					      m->rpc_frame_buf, VGPU_RX_BUF_SIZE, &total);
+
+		if (rc == VGPU_OK)
+			rc = r620_publish(m, total);
+		if (rc) {
+			pr_err_ratelimited("vgpu_rs[vm%u]: R620 reply fn=%u len=%zu failed rc=%d\n",
+					   m->vm_id, fn, len, rc);
+			return rc;
+		}
+		off += chunk;
+		rpc_seq++;
+	} while (off < len);
+	return 0;
+}
+
+static int r620_send_gmcapi(struct vgpu_rs_mdev *m, u32 status, const u8 *sci, size_t sci_len)
+{
+	size_t total = 0;
+	int rc = vgpu_r620_encode_gmcapi_reply(m->r620_req, m->r620_len, status, sci, sci_len,
+					       m->rpc_frame_buf, VGPU_RX_BUF_SIZE, &total);
+
+	if (rc != VGPU_OK && sci) {
+		pr_err("vgpu_rs[vm%u]: static info (%zu bytes) cannot be encoded rc=%d\n",
+		       m->vm_id, sci_len, rc);
+		return r620_send_gmcapi(m, 0x1fu, NULL, 0);
+	}
+	return rc == VGPU_OK ? r620_publish(m, total) : rc;
+}
+
+/* Send the mediator's 570 reply to the request in r620_req. */
+static int r620_post_reply(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_result, u32 rpc_seq,
+			   const u8 *payload, size_t len)
+{
+	size_t out_len = 0;
+	int rc;
+
+	if (m->r620_init)
+		return r620_send_gmcapi(m, rpc_result, rpc_result ? NULL : payload,
+					rpc_result ? 0 : len);
+	rc = vgpu_r620_reply(fn, m->r620_req, m->r620_len, payload, len,
+			     m->r620_out, R620_MSG_MAX, &out_len);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs[vm%u]: R620 reply translation fn=%u len=%zu failed rc=%d\n",
+		       m->vm_id, fn, len, rc);
+		return rc;
+	}
+	if ((fn == RPC_FN_GSP_RM_CONTROL && out_len >= 40u) ||
+	    (fn == RPC_FN_GSP_RM_ALLOC && out_len >= 32u)) {
+		u32 id = get_unaligned_le32(m->r620_out + (fn == RPC_FN_GSP_RM_CONTROL ? 8 : 12));
+		u32 st = get_unaligned_le32(m->r620_out + (fn == RPC_FN_GSP_RM_CONTROL ? 12 : 16));
+
+		if (st || rpc_result)
+			pr_info_ratelimited("vgpu_rs[vm%u]: R620 fn=%u 0x%08x len=%zu failed: status=0x%x rpc=0x%x\n",
+					    m->vm_id, fn, id, out_len, st, rpc_result);
+	}
+	return r620_send(m, fn, rpc_result, rpc_seq, m->r620_out, out_len);
+}
+
 static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 				    u32 rpc_result, u32 rpc_seq,
 				    const void *payload, size_t payload_len)
@@ -83,6 +232,9 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 		}
 	}
 
+	if (m->q_r620)
+		return r620_post_reply(m, function, rpc_result, rpc_seq, payload, payload_len);
+
 	rc = vgpu_rpc_encode_reply(m->q_stat_seq, function, rpc_result, rpc_seq,
 				   payload, payload_len,
 				   m->rpc_frame_buf, VGPU_RX_BUF_SIZE,
@@ -102,10 +254,7 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 		u32 tries;
 		bool has_space = false;
 
-		for (tries = 0; tries < 2000u && !kthread_should_stop() &&
-				READ_ONCE(m->queue_linked) &&
-				READ_ONCE(m->reset_req_gen) <= READ_ONCE(m->reset_done_gen);
-		     tries++) {
+		for (tries = 0; tries < 2000u && guest_status_wait_ok(m); tries++) {
 			__le32 srp_le = 0;
 			u32 srp, used, free_slots;
 
@@ -153,14 +302,7 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 		m->q_stat_seq++;
 	}
 
-	/* Raise GSP event IRQ (vector 155) + signal MSI-X */
-	{
-		unsigned long flags;
-		spin_lock_irqsave(&m->bar0_lock, flags);
-		vgpu_guest_bar0_raise_gsp_irq(m->bar0_model);
-		spin_unlock_irqrestore(&m->bar0_lock, flags);
-	}
-	mdev_inject_irq(m, 0);
+	guest_raise_gsp_irq(m);
 	return 0;
 }
 
@@ -376,6 +518,58 @@ static bool guest_track_root_client(struct vgpu_rs_mdev *m, u32 host_client)
  * Guest queue chain parser (LibOS -> RMARGS -> MESSAGE_QUEUE_INIT_ARGUMENTS)
  * ------------------------------------------------------------------------- */
 
+/* Read the queue arguments of an R620 guest into the older layout.
+ * Returns 1 for an R620 guest, 0 for an older one, or an error. */
+static int r620_read_args(struct vgpu_rs_mdev *m, u64 gsp_args_gpa, struct gsprm_mq_init_args *mq)
+{
+	struct vgpu_r620_queue_args qa;
+	u8 raw[VGPU_R620_ARGS_LEN];
+	int rc;
+
+	rc = vfio_dma_rw(&m->vdev, gsp_args_gpa, raw, sizeof(raw), false);
+	if (rc)
+		return rc;
+	rc = vgpu_r620_parse_args(raw, sizeof(raw), &qa);
+	if (rc == -ENOENT)
+		return 0;
+	/* The host firmware of the 0FB profile has other layouts than 570.144. */
+	if (rc != VGPU_OK || mdev_is_zero_fb(m)) {
+		pr_err("vgpu_rs[vm%u]: R620 guest queues not supported (rc=%d)\n", m->vm_id, rc);
+		return -EOPNOTSUPP;
+	}
+	if (!m->r620_req)
+		m->r620_req = kvzalloc(R620_MSG_MAX, GFP_KERNEL);
+	if (!m->r620_out)
+		m->r620_out = kvzalloc(R620_MSG_MAX, GFP_KERNEL);
+	if (!m->r620_tx)
+		m->r620_tx = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+	if (!m->r620_req || !m->r620_out || !m->r620_tx)
+		return -ENOMEM;
+	memset(mq, 0, sizeof(*mq));
+	mq->shared_mem_pa = qa.shared_mem_pa;
+	mq->pte_count = qa.pte_count;
+	mq->cmd_queue_off = qa.cmd_queue_off;
+	mq->stat_queue_off = qa.stat_queue_off;
+	return 1;
+}
+
+static int r620_link_status_queue(struct vgpu_rs_mdev *m)
+{
+	u8 hdr[VGPU_R620_TX_HDR_LEN];
+	int rc = vgpu_r620_encode_tx_header(m->q_stat_size, m->q_entry_off, hdr);
+
+	if (rc != VGPU_OK)
+		return rc;
+	m->r620_init = false;
+	m->r620_len = 0;
+	m->r620_need = 0;
+	r620_reg_write(m, R620_REG_CMDQ_READ, 0);
+	r620_reg_write(m, R620_REG_STATQ_WRITE, 0);
+	r620_reg_write(m, R620_REG_STATQ_READ, 0);
+	/* The guest polls for this header, so it comes last. */
+	return guest_q_rw(m, m->q_stat_off, hdr, sizeof(hdr), true);
+}
+
 static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, bool is_gb202_cot)
 {
 	struct gsprm_libos_region *regions;
@@ -439,9 +633,15 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 		return -ENOENT;
 	}
 
-	rc = vfio_dma_rw(&m->vdev, gsp_args_gpa, &mq, sizeof(mq), false);
-	if (rc)
+	rc = r620_read_args(m, gsp_args_gpa, &mq);
+	if (rc < 0)
 		return rc;
+	m->q_r620 = rc == 1;
+	if (!m->q_r620) {
+		rc = vfio_dma_rw(&m->vdev, gsp_args_gpa, &mq, sizeof(mq), false);
+		if (rc)
+			return rc;
+	}
 
 	if (!mq.shared_mem_pa || !mq.pte_count || mq.pte_count > 1024u) {
 		pr_err("vgpu_rs[vm%u]: invalid MQ args pa=0x%llx ptes=%u\n",
@@ -497,6 +697,13 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 	if (!m->q_cmd_mc || !m->q_stat_mc)
 		return -EINVAL;
 
+	if (m->q_r620) {
+		rc = r620_link_status_queue(m);
+		if (rc)
+			return rc;
+		goto linked;
+	}
+
 	/* Write status TX header + RX header (SWAP_RX) */
 	memset(&tx, 0, sizeof(tx));
 	tx.version = GSPRM_MSGQ_VERSION;
@@ -515,6 +722,7 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 	if (rc)
 		return rc;
 
+linked:
 	m->queue_linked = true;
 
 	/* Re-enable BAR1 discovery/trapped writes for a fresh guest driver session
@@ -544,6 +752,12 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 	pr_info("vgpu_rs[vm%u]: guest queues linked (cmd_mc=%u stat_mc=%u slice=[0x%llx..0x%llx))\n",
 		m->vm_id, m->q_cmd_mc, m->q_stat_mc,
 		m->slice.base, m->slice.base + m->slice.size);
+
+	if (m->q_r620) {
+		/* R620 waits for the reply to its GMCAPI GSP_INIT instead. */
+		pr_info("vgpu_rs[vm%u]: guest driver is R620 or later\n", m->vm_id);
+		return 0;
+	}
 
 	/* Post GSP_INIT_DONE (0x1001, 4-byte bIsD3Hot=0) event immediately */
 	{
@@ -2897,6 +3111,140 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	}
 }
 
+static void r620_handle_gmcapi(struct vgpu_rs_mdev *m, u32 cmd)
+{
+	switch (cmd) {
+	case VGPU_R620_GMCAPI_GSP_INIT:
+		/* Same data as GET_GSP_STATIC_INFO, which R620 no longer sends. */
+		memset(m->r620_tx, 0, 1656u);
+		m->r620_init = true;
+		guest_handle_one_rpc(m, RPC_FN_GET_GSP_STATIC_INFO, 0, m->r620_tx, 1656u);
+		m->r620_init = false;
+		break;
+	case VGPU_R620_GMCAPI_GSP_SUSPEND:
+		/* No reply: the guest polls for the suspended state, then unloads.
+		 * It frees the queues, so stop polling them. */
+		(void)mdev_rpc_unload_guest_cb(m);
+		WRITE_ONCE(m->queue_linked, false);
+		kfree(m->q_ptes);
+		m->q_ptes = NULL;
+		m->q_pte_count = 0;
+		break;
+	default:
+		pr_info_ratelimited("vgpu_rs[vm%u]: GMCAPI command 0x%06x answered locally\n",
+				    m->vm_id, cmd);
+		(void)r620_send_gmcapi(m, 0, NULL, 0);
+		break;
+	}
+}
+
+static void r620_handle_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq)
+{
+	size_t len = 0;
+	int rc = vgpu_r620_request(fn, m->r620_req, m->r620_len,
+				   m->r620_tx, VGPU_RX_BUF_SIZE, &len);
+
+	switch (rc) {
+	case VGPU_R620_FORWARD:
+		guest_handle_one_rpc(m, fn, rpc_seq, m->r620_tx, len);
+		break;
+	case VGPU_R620_REPLY:
+		(void)r620_send(m, fn, 0, rpc_seq, m->r620_req, m->r620_len);
+		break;
+	default:
+		pr_warn_ratelimited("vgpu_rs[vm%u]: malformed R620 request fn=%u len=%zu\n",
+				    m->vm_id, fn, m->r620_len);
+		(void)r620_send(m, fn, 0x1fu, rpc_seq, m->r620_req, m->r620_len);
+		break;
+	}
+}
+
+/* Collect one record; returns true if r620_req holds a complete request. */
+static bool r620_collect(struct vgpu_rs_mdev *m, const struct vgpu_r620_record *rec)
+{
+	const u8 *payload = m->rpc_req_buf + rec->payload_off;
+	size_t len = rec->payload_len;
+
+	if (rec->kind == VGPU_R620_KIND_RPC && rec->function == RPC_FN_CONTINUATION) {
+		if (!m->r620_need)
+			return false;
+		len = min_t(size_t, len, m->r620_need - m->r620_len);
+		memcpy(m->r620_req + m->r620_len, payload, len);
+		m->r620_len += len;
+	} else {
+		size_t need = rec->kind == VGPU_R620_KIND_RPC ?
+			      vgpu_r620_request_len(rec->function, payload, len) : len;
+
+		m->r620_need = 0;
+		if (need > R620_MSG_MAX) {
+			/* NV_ERR_NO_MEMORY without a payload: reassembly failed */
+			(void)r620_send(m, rec->function, 0x51u, rec->rpc_seq, payload, 0);
+			return false;
+		}
+		memcpy(m->r620_req, payload, len);
+		m->r620_len = len;
+		m->r620_need = need;
+		m->r620_fn = rec->function;
+		m->r620_seq = rec->rpc_seq;
+	}
+	if (m->r620_len < m->r620_need)
+		return false;
+	m->r620_need = 0;
+	return true;
+}
+
+static void r620_poll_cmd_queue(struct vgpu_rs_mdev *m)
+{
+	while (!kthread_should_stop() && READ_ONCE(m->queue_linked) &&
+	       mdev_rpc_dispatch_allowed(m) &&
+	       READ_ONCE(m->reset_req_gen) <= READ_ONCE(m->reset_done_gen)) {
+		u32 pending = r620_reg_read(m, R620_REG_CMDQ_WRITE) - m->q_cmd_rp;
+		struct vgpu_r620_record rec;
+		bool ok;
+		u32 i;
+
+		if (!pending)
+			return;
+		if (pending > m->q_cmd_mc) {
+			pr_err_ratelimited("vgpu_rs[vm%u]: bad command queue counter (read %u, pending %u)\n",
+					   m->vm_id, m->q_cmd_rp, pending);
+			return;
+		}
+		/* Pairs with the guest's barrier before it moves the counter. */
+		smp_rmb();
+		memset(&rec, 0, sizeof(rec));
+		rec.elem_count = 1u;
+		for (i = 0, ok = true; i < rec.elem_count; i++) {
+			u32 slot = (m->q_cmd_rp + i) % m->q_cmd_mc;
+
+			if (guest_q_rw(m, m->q_cmd_off + m->q_entry_off +
+				       (u64)slot * GSPRM_ELEM_SIZE,
+				       m->rpc_req_buf + (size_t)i * GSPRM_ELEM_SIZE,
+				       GSPRM_ELEM_SIZE, false))
+				return;
+			if (i)
+				continue;
+			ok = vgpu_r620_decode_record(m->rpc_req_buf, GSPRM_ELEM_SIZE,
+						     &rec) == VGPU_OK;
+			if (!ok || !rec.elem_count || rec.elem_count > 16u ||
+			    rec.elem_count > pending) {
+				pr_err_ratelimited("vgpu_rs[vm%u]: bad R620 record at %u (pending %u)\n",
+						   m->vm_id, m->q_cmd_rp, pending);
+				ok = false;
+				rec.elem_count = 1u;
+			}
+		}
+		m->q_cmd_rp += rec.elem_count;
+		r620_reg_write(m, R620_REG_CMDQ_READ, m->q_cmd_rp);
+		if (!ok || !r620_collect(m, &rec))
+			continue;
+		if (rec.kind == VGPU_R620_KIND_GMCAPI)
+			r620_handle_gmcapi(m, rec.function);
+		else
+			r620_handle_rpc(m, m->r620_fn, m->r620_seq);
+	}
+}
+
 static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 {
 	__le32 wp_le = 0;
@@ -2904,6 +3252,10 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 
 	if (!m->queue_linked || atomic_read(&m->open_count) <= 0)
 		return;
+	if (m->q_r620) {
+		r620_poll_cmd_queue(m);
+		return;
+	}
 
 	/* Command queue TX header writePtr is at cmd_off + 0x10 */
 	if (guest_q_rw(m, m->q_cmd_off + 0x10u, &wp_le, 4, false))

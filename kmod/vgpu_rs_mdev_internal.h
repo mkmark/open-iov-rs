@@ -109,6 +109,14 @@
 #define GSPRM_MSGQ_FLAGS_SWAP_RX   1u
 #define GSPRM_RECORD_PAYLOAD_OFF   0x50u
 
+/* MSGQ 2.0 (R620): free-running element counters in BAR0 */
+#define R620_REG_CMDQ_WRITE        0x00110c00u /* guest */
+#define R620_REG_CMDQ_READ         0x00110c04u /* host */
+#define R620_REG_STATQ_WRITE       0x00110c80u /* host */
+#define R620_REG_STATQ_READ        0x00110c84u /* guest */
+/* Largest reassembled request: Windows sends a control of 397 KiB. */
+#define R620_MSG_MAX               (1u << 20)
+
 #define RPC_FN_SET_GUEST_SYS_INFO  1u
 #define RPC_FN_ALLOC_MEMORY        4u
 #define RPC_FN_FREE                10u
@@ -219,6 +227,17 @@ struct vgpu_rs_mdev {
 	u32 q_cmd_rp;
 	u32 q_stat_wp;
 	u32 q_stat_seq;
+	/* Guest driver R620 or later. The read and write positions above are then
+	 * free-running counters. All fields are used by the GSP thread only. */
+	bool q_r620;
+	bool r620_init;       /* the reply being made answers GMCAPI GSP_INIT */
+	u8 *r620_req;         /* R620_MSG_MAX: request as the guest sent it */
+	u8 *r620_out;         /* R620_MSG_MAX: reply in the guest's layout */
+	u8 *r620_tx;          /* VGPU_RX_BUF_SIZE: request in the 570 layout */
+	size_t r620_len;      /* bytes in r620_req */
+	size_t r620_need;     /* full length while continuations are missing, else 0 */
+	u32 r620_fn;
+	u32 r620_seq;
 
 	/* Guest BAR1/BAR2 PDE3[0] latched from UPDATE_BAR_PDE (fn 70) */
 	u64 bar1_pd3e;

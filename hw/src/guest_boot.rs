@@ -111,6 +111,12 @@ pub const REG_GSP_ENGINE: u32 = 0x0011_03c0;
 pub const REG_GSP_QUEUE_HEAD0: u32 = 0x0011_0c00;
 /// GSP command queue tail (`0x110c08`).
 pub const REG_GSP_QUEUE_TAIL0: u32 = 0x0011_0c08;
+/// `NV_PGSP_QUEUE_TAIL(0)`: MSGQ 2.0 command queue read counter (R620, host-owned).
+pub const REG_GSP_CMDQ_READ: u32 = 0x0011_0c04;
+/// `NV_PGSP_MSGQ_HEAD(0)`: MSGQ 2.0 status queue write counter (R620, host-owned).
+pub const REG_GSP_STATQ_WRITE: u32 = 0x0011_0c80;
+/// `NV_PGSP_MSGQ_TAIL(0)`: MSGQ 2.0 status queue read counter (R620, guest-owned).
+pub const REG_GSP_STATQ_READ: u32 = 0x0011_0c84;
 
 /// GA10x GSP RISC-V `CPUCTL` (`ACTIVE_STAT` = bit 7).
 pub const REG_GSP_RISCV_CPUCTL: u32 = 0x0011_1388;
@@ -336,6 +342,9 @@ pub struct GuestBar0Model {
     gsp_riscv_bcr_ctrl: u32,
     gsp_queue_head0: u32,
     gsp_queue_tail0: u32,
+    gsp_cmdq_read: u32,
+    gsp_statq_write: u32,
+    gsp_statq_read: u32,
 
     sec2_mailbox0: u32,
     sec2_mailbox1: u32,
@@ -435,6 +444,9 @@ impl GuestBar0Model {
             gsp_riscv_bcr_ctrl: GA10X_RISCV_BCR_VALID,
             gsp_queue_head0: 0,
             gsp_queue_tail0: 0,
+            gsp_cmdq_read: 0,
+            gsp_statq_write: 0,
+            gsp_statq_read: 0,
 
             sec2_mailbox0: 0,
             sec2_mailbox1: 0,
@@ -694,6 +706,9 @@ impl GuestBar0Model {
             REG_GSP_DMATRFCMD | REG_SEC2_DMATRFCMD => Some(FALCON_DMATRFCMD_IDLE),
             REG_GSP_QUEUE_HEAD0 => Some(self.gsp_queue_head0),
             REG_GSP_QUEUE_TAIL0 => Some(self.gsp_queue_tail0),
+            REG_GSP_CMDQ_READ => Some(self.gsp_cmdq_read),
+            REG_GSP_STATQ_WRITE => Some(self.gsp_statq_write),
+            REG_GSP_STATQ_READ => Some(self.gsp_statq_read),
             REG_TU102_GSP_RISCV_STATUS => Some(if (self.gsp_riscv_cpuctl & GA10X_RISCV_ACTIVE_BIT) != 0 {
                 TU102_RISCV_STATUS_ACTIVE_BIT
             } else {
@@ -862,6 +877,21 @@ impl GuestBar0Model {
             }
             REG_GSP_QUEUE_TAIL0 => {
                 self.gsp_queue_tail0 = val;
+                GuestTrapAction::None
+            }
+            // The host writes the two counters it owns through this path too. It
+            // keeps its own copies, so a guest that overwrites them only stops
+            // its own queue.
+            REG_GSP_CMDQ_READ => {
+                self.gsp_cmdq_read = val;
+                GuestTrapAction::None
+            }
+            REG_GSP_STATQ_WRITE => {
+                self.gsp_statq_write = val;
+                GuestTrapAction::None
+            }
+            REG_GSP_STATQ_READ => {
+                self.gsp_statq_read = val;
                 GuestTrapAction::None
             }
             REG_GSP_RISCV_IRQMASK | REG_TU102_GSP_RISCV_IRQMASK => {
