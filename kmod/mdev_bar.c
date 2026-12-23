@@ -1262,6 +1262,9 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		if (off >= pcfg_off &&
 		    off + count <= pcfg_off + VGPU_MDEV_PCFG_SIZE) {
 			mdev_cfg_write_bytes(m, off - pcfg_off, src, count);
+			/* NV_XVE_CYA_2: the driver re-arms its MSI here after each ISR pass. */
+			if (off - pcfg_off == 0x704u)
+				mdev_nonstall_rearm(m, 0ULL);
 			return;
 		}
 	}

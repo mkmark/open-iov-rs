@@ -3415,6 +3415,33 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 static DEFINE_SPINLOCK(g_nonstall_lock);
 static struct vgpu_rs_mdev *g_active_mdevs[32];
 
+/* Send the MSI-X that mdev_poll_phys_nonstall_irqs() held back if LEAF[0..1] is
+ * still pending: the guest cleared only the bits it had read. Called when the
+ * guest re-arms its MSI, as hardware does, and as a backstop from the poll. */
+void mdev_nonstall_rearm(struct vgpu_rs_mdev *m, u64 min_age_ns)
+{
+	unsigned long flags;
+	u32 top = 0u, top_en = 0u;
+	bool send = false;
+	u64 now;
+
+	if (!READ_ONCE(m->nonstall_inj_held) || !m->bar0_model)
+		return;
+	spin_lock_irqsave(&m->bar0_lock, flags);
+	now = ktime_get_ns();
+	if (m->nonstall_inj_held && now - m->last_nonstall_inj_ns >= min_age_ns) {
+		(void)vgpu_guest_bar0_read32(m->bar0_model, 0x00b81600u, 0ULL, &top);
+		(void)vgpu_guest_bar0_read32(m->bar0_model, 0x00b81608u, 0ULL, &top_en);
+		send = (top & top_en & 1u) != 0u;
+		m->nonstall_inj_held = false;
+		if (send)
+			m->last_nonstall_inj_ns = now;
+	}
+	spin_unlock_irqrestore(&m->bar0_lock, flags);
+	if (send)
+		mdev_inject_irq(m, 0);
+}
+
 static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 {
 	unsigned long flags;
@@ -3431,21 +3458,41 @@ static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 	if (l1)
 		vgpu_rs_phys_write32(d, 0x00b81004u, l1);
 	if (l0 || l1) {
+		u64 now = ktime_get_ns();
+
 		for (i = 0; i < ARRAY_SIZE(g_active_mdevs); i++) {
 			struct vgpu_rs_mdev *vm = g_active_mdevs[i];
 			unsigned long bflags;
+			u32 top = 0u;
 			int inj;
 
 			if (!vm || vm->parent != d || !READ_ONCE(vm->queue_linked) ||
 			    !vm->bar0_model || atomic_read(&vm->doorbell_seen) == 0)
 				continue;
 			spin_lock_irqsave(&vm->bar0_lock, bflags);
+			(void)vgpu_guest_bar0_read32(vm->bar0_model, 0x00b81600u, 0ULL, &top);
 			inj = vgpu_guest_bar0_raise_nonstall(vm->bar0_model, l0, l1);
+			if (inj == 1) {
+				/* TOP bit 0 was already set: the guest has yet to handle the last
+				 * MSI-X and mostly finds the new bits then. A second one costs it
+				 * an empty ISR pass of about 14 trapped accesses, so hold it back
+				 * until mdev_nonstall_rearm(). */
+				if ((top & 1u) && now - vm->last_nonstall_inj_ns < NSEC_PER_MSEC) {
+					vm->nonstall_inj_held = true;
+					inj = 0;
+				} else {
+					vm->nonstall_inj_held = false;
+					vm->last_nonstall_inj_ns = now;
+				}
+			}
 			spin_unlock_irqrestore(&vm->bar0_lock, bflags);
 			if (inj == 1)
 				mdev_inject_irq(vm, 0);
 		}
 	}
+	for (i = 0; i < ARRAY_SIZE(g_active_mdevs); i++)
+		if (g_active_mdevs[i] && g_active_mdevs[i]->parent == d)
+			mdev_nonstall_rearm(g_active_mdevs[i], NSEC_PER_MSEC);
 	spin_unlock_irqrestore(&g_nonstall_lock, flags);
 }
 

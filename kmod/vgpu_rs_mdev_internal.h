@@ -166,6 +166,9 @@ struct gsprm_tx_hdr {
 	u32 entry_off;
 };
 
+#define VGPU_CE_GPE_CHUNK  64u
+#define VGPU_CE_PB_MEMO_DW 64u
+
 struct vgpu_mdev_type_desc {
 	struct mdev_type mtype;
 	u64 vram_bytes;
@@ -263,6 +266,8 @@ struct vgpu_rs_mdev {
 	struct vgpu_bar1_sync_state bar1_sync;
 	atomic_t doorbell_seen;
 	u64 last_doorbell_ns;   /* opens the fast non-stall interrupt poll window */
+	u64 last_nonstall_inj_ns; /* bar0_lock: last MSI-X sent for LEAF[0..1] */
+	bool nonstall_inj_held;   /* bar0_lock: an MSI-X was held back since then */
 	bool irq_poll_hot;      /* GSP thread is inside that window */
 
 	/* Per-VM pinned guest sysmem pages (O(1) hash table + O(log N) range RB-trees) */
@@ -349,6 +354,8 @@ struct vgpu_rs_mdev {
 	bool in_mdev_list;
 	u32 *ce_orig_scratch; /* reusable under chan_lock; avoids alloc on clean PBs (Astra R4) */
 	size_t ce_orig_scratch_dw;
+	u32 ce_gpe_buf[VGPU_CE_GPE_CHUNK * 2u]; /* chan_lock: GPFIFO entries read ahead by the CE scan */
+	u32 ce_pb_memo[VGPU_CE_PB_MEMO_DW];     /* chan_lock: last small pushbuffer of the running scan */
 	u64 rpc_count;
 	u8 *rpc_req_buf;
 	u8 *rpc_tx_host_buf;
@@ -913,6 +920,7 @@ bool guest_free_all_root_clients(struct vgpu_rs_mdev *m);
 void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m);
 int vgpu_rs_gsp_thread(void *data);
 void mdev_note_doorbell(struct vgpu_rs_mdev *m);
+void mdev_nonstall_rearm(struct vgpu_rs_mdev *m, u64 min_age_ns);
 
 /* Defined in mdev_bar.c */
 void mdev_init_pci_cfg(struct vgpu_rs_mdev *m);
