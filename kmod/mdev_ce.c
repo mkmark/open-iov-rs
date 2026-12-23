@@ -894,19 +894,15 @@ static uint32_t mdev_ce_wait_acq_cb(void *vctx, uint64_t sva, uint32_t want)
 {
 	struct vgpu_ce_scan_cb_ctx *c = vctx;
 	u32 cur_sv = 0;
-	int aw;
 
 	if (!sva)
 		return 0u;
+	/* One check, no wait: chan_lock is held here. The GPU waits for the ACQUIRE
+	 * itself; only a batch with page-table writes or missed VAs has to see it
+	 * satisfied first, and the doorbell path polls for those after it drops the lock. */
 	if (!mdev_ce_rw_va(c->m, c->ch, sva, &cur_sv, 4, false) &&
 	    (s32)(cur_sv - want) >= 0)
 		return 1u;
-	for (aw = 0; aw < 20; aw++) {
-		usleep_range(40, 80);
-		if (!mdev_ce_rw_va(c->m, c->ch, sva, &cur_sv, 4, false) &&
-		    (s32)(cur_sv - want) >= 0)
-			return 1u;
-	}
 	return 0u;
 }
 
