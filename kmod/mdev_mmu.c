@@ -504,18 +504,88 @@ err_alloc:
 	return -ENOMEM;
 }
 
+/* Mark every mirrored table with a 64 KiB or 2 MiB VID leaf over inst_base for a
+ * new translation. The walk then maps that leaf with 4 KiB entries, because the
+ * channel is already in the instance snapshot. Returns true if there was one. */
+static bool mdev_split_inst_base_leaves(struct vgpu_rs_mdev *m, u64 inst_base)
+{
+	struct vgpu_pt_node *node;
+	u64 target = m->slice.base + inst_base;
+	bool is_v3 = mdev_is_v3(m);
+	bool any = false, any_multi = false;
+
+	mutex_lock(&m->pt_lock);
+	list_for_each_entry(node, &m->pt_list, lnode) {
+		const u64 *tbl = (const u64 *)node->cpu;
+		u32 cnt, step, j;
+		u64 span;
+
+		if (!tbl)
+			continue;
+		if (node->level == 5u) {
+			cnt = 32u;
+			step = 1u;
+			span = 0x10000ULL;
+		} else if (node->level == 0u) {
+			cnt = 256u;
+			step = 2u;
+			span = 0x200000ULL;
+		} else {
+			continue;
+		}
+		for (j = 0; j < cnt; j++) {
+			u64 e = tbl[j * step];
+			u64 pa;
+
+			if (!(e & 1ULL) || ((e >> 1) & 3ULL) != 0u)
+				continue;
+			pa = (is_v3 ? (e & 0x000000fffffff000ULL)
+				    : (((e >> 8) & 0x01ffffffULL) << 12)) & ~(span - 1ULL);
+			if (target < pa || target - pa >= span)
+				continue;
+			node->hash_valid = false;
+			node->dirty = true;
+			any = true;
+			if (mdev_propagate_child_dirty(node))
+				any_multi = true;
+			break;
+		}
+	}
+	if (any_multi) {
+		u8 max_dir_lvl = is_v3 ? 3u : 2u;
+
+		list_for_each_entry(node, &m->pt_list, lnode) {
+			u8 lvl = node->level & 0x7fu;
+
+			if (lvl <= max_dir_lvl || (is_v3 && lvl == 6u))
+				node->child_dirty = true;
+		}
+	}
+	if (any) {
+		m->vas_fast_epoch++;
+		atomic_set(&m->pt_vram_dirty, 1);
+	}
+	mutex_unlock(&m->pt_lock);
+	return any;
+}
+
 /* Downgrade any already-mirrored writable VID leaf PTE overlapping a newly
- * allocated channel's inst_base to READ_ONLY in-place + flush MMU (Astra #6). */
+ * allocated channel's inst_base to READ_ONLY in-place + flush MMU (Astra #6).
+ * Large leaves are split first: a guest that maps all of its FB with 2 MiB pages
+ * writes right beside its instance blocks, also while this function runs. */
 int mdev_protect_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 {
 	struct vgpu_pt_node *node;
 	u64 target_lo = m->slice.base + inst_base;
 	u64 target_hi = target_lo + 0x1000ULL;
-	bool changed = false;
+	bool changed;
 	int rc = 0;
 
 	if (!inst_base)
 		return 0;
+	changed = mdev_split_inst_base_leaves(m, inst_base);
+	if (changed)
+		(void)mdev_sync_all_vas(m);
 	mutex_lock(&m->pt_lock);
 	{
 		bool is_v3 = mdev_is_v3(m);
@@ -1417,6 +1487,10 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	if (out_inst_updated)
 		*out_inst_updated = false;
 	if (!ch || !ch->active || !ch->inst_base)
+		return 0;
+	/* Do not install a page directory while the guest can still write the
+	 * instance block: mdev_protect_inst_base_ptes() comes first. */
+	if (!ch->inst_is_sys && !ch->inst_protected)
 		return 0;
 
 	spin_lock_irqsave(&m->pdb_lock, pflags);

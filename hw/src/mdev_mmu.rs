@@ -1527,6 +1527,24 @@ pub const fn vas_mirror_node_level_for_va_v3(va: u64, geom_level: u8) -> u8 {
     }
 }
 
+/// True when `gpte` is a VID leaf larger than 4 KiB that covers a live channel
+/// instance block. Such a leaf is mirrored as 4 KiB entries, so that only the
+/// instance block itself becomes read-only and not its neighbours.
+fn vid_leaf_covers_inst<F: GmmuFmt>(gpte: u64, leaf_bytes: u64, insts: &[u64]) -> bool {
+    match F::decode_leaf(gpte) {
+        LeafTarget::Vid(gpa) => {
+            leaf_bytes > PAGE_4K
+                && overlaps_any_inst(
+                    gpa & !leaf_bytes.wrapping_sub(1),
+                    leaf_bytes,
+                    insts,
+                    insts.len(),
+                )
+        },
+        _ => false,
+    }
+}
+
 /// Translate a single leaf PTE (`4K`, `64K`, or `2M`) for a channel VAS,
 /// returning `(host_pte, need_split)`. Sets `*pin_failed = true` if a SYS
 /// backing pin failed so callers keep the table hash invalid and retryable.
@@ -1544,6 +1562,9 @@ fn mirror_vas_leaf<F: GmmuFmt, O: VasMirrorOps>(
         LeafTarget::Sparse => (F::SPARSE_PTE, false),
         LeafTarget::Invalid => (0, false),
         LeafTarget::Vid(_) => {
+            if vid_leaf_covers_inst::<F>(gpte, leaf_bytes, insts) {
+                return (0, true);
+            }
             let nv = F::translate_vas_vid_leaf(sl, gpte, leaf_bytes, insts);
             if nv != 0 {
                 *vid_cnt = vid_cnt.saturating_add(1);
@@ -1767,12 +1788,13 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                 && prev_big == 0
                 && prev_sml != 0
                 && prev_sml != h_sml
-                && matches!(F::decode_leaf(g_big), LeafTarget::Sys(_))
+                && (matches!(F::decode_leaf(g_big), LeafTarget::Sys(_))
+                    || vid_leaf_covers_inst::<F>(g_big, WIN_2M, insts))
             {
                 // Previously split 2 MiB leaf: reuse cached synthetic 4 KiB table directly
                 // when both PD0 and native PT_SMALL hashes are unchanged.
                 // Guarding on `prev_sml != 0 && prev_sml != h_sml` + `LeafTarget::Sys`
-                // prevents allocating spurious synthetic PT nodes for non-split leaves
+                // (or a VID leaf over an instance block) prevents allocating spurious synthetic PT nodes for non-split leaves
                 // (e.g., SMSKED_MESSAGE, PEER, or out-of-slice/0FB VID leaves).
                 let sk = u64::try_from(i)
                     .ok()
@@ -1829,7 +1851,8 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                         {
                             return None;
                         }
-                        if let LeafTarget::Sys(base_gpa) = F::decode_leaf(g_big) {
+                        let split_leaf = F::decode_leaf(g_big);
+                        if matches!(split_leaf, LeafTarget::Sys(_) | LeafTarget::Vid(_)) {
                             let mut split_pin_fail = false;
                             let mut j: usize = 0;
                             while j < 512 {
@@ -1849,7 +1872,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                     });
                                 if native_valid {
                                     ops.pt_write_host(synth_hdl, j, base_entry);
-                                } else {
+                                } else if let LeafTarget::Sys(base_gpa) = split_leaf {
                                     let pinned = u64::try_from(j)
                                         .ok()
                                         .and_then(|v| base_gpa.checked_add(v.wrapping_mul(PAGE_4K)))
@@ -1863,6 +1886,21 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                         split_pin_fail = true;
                                         0
                                     };
+                                    ops.pt_write_host(
+                                        synth_hdl,
+                                        j,
+                                        if nv != 0 { nv } else { base_entry },
+                                    );
+                                } else {
+                                    let nv = u64::try_from(j)
+                                        .ok()
+                                        .and_then(|sub| F::synth_4k_from_large(g_big, sub))
+                                        .map_or(0, |sub_gp| {
+                                            F::translate_vas_vid_leaf(sl, sub_gp, PAGE_4K, insts)
+                                        });
+                                    if nv != 0 {
+                                        *vid_cnt = vid_cnt.saturating_add(1);
+                                    }
                                     ops.pt_write_host(
                                         synth_hdl,
                                         j,
@@ -2146,8 +2184,15 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
         }
 
         if slot_dirty {
-            ops.pt_write_host(node.hdl, idx_big, h_big);
-            ops.pt_write_host(node.hdl, idx_sml, h_sml);
+            // Splitting or rejoining a live large page: publish the new half
+            // first, so that the GPU never sees both halves empty.
+            if h_big == 0 {
+                ops.pt_write_host(node.hdl, idx_sml, h_sml);
+                ops.pt_write_host(node.hdl, idx_big, h_big);
+            } else {
+                ops.pt_write_host(node.hdl, idx_big, h_big);
+                ops.pt_write_host(node.hdl, idx_sml, h_sml);
+            }
         }
         i = i.saturating_add(1);
     }
@@ -2914,6 +2959,100 @@ mod tests {
         backend.guest_pages.remove(&(0x9000, true));
         let r_fail = vas_mirror_pd3_v1(&mut backend, sl, 0x1000, false, &g_pd3, &[], &mut scratch);
         assert!(!r_fail.ok);
+    }
+
+    #[test]
+    fn vas_mirror_splits_large_vid_leaf_over_an_instance_block() {
+        const RO: u64 = 1 << 6;
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x1000_0000,
+        };
+        let mut backend = RecVasBackend {
+            guest_pages: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            pool: Vec::new(),
+        };
+        let pde_vid = |pa: u64| ((pa >> 12) << 8) | 0x2u64;
+        let leaf_vid = |pa: u64| ((pa >> 12) << 8) | 0x1u64;
+        let host_pa = |e: u64| ((e >> 8) & 0x01ff_ffffu64) << 12;
+        let mut pd2 = alloc::vec![0u64; 512];
+        pd2[0] = pde_vid(0x3000);
+        let mut pd1 = alloc::vec![0u64; 512];
+        pd1[0] = pde_vid(0x4000);
+        let mut pd0 = alloc::vec![0u64; 512];
+        pd0[0] = leaf_vid(0x0020_0000); // 2 MiB, covers inst_a
+        pd0[2] = leaf_vid(0x0040_0000); // 2 MiB, covers none
+        pd0[4] = ((0x5000u64 >> 8) << 4) | 0x2u64; // 64 KiB table
+        let mut big = alloc::vec![0u64; 32];
+        big[0] = leaf_vid(0x0060_0000);
+        big[1] = leaf_vid(0x0061_0000); // covers inst_b
+        backend.guest_pages.insert((0x2000, false), pd2);
+        backend.guest_pages.insert((0x3000, false), pd1);
+        backend.guest_pages.insert((0x4000, false), pd0);
+        backend.guest_pages.insert((0x5000, false), big);
+        let inst_a = 0x0037_f000u64;
+        let inst_b = 0x0061_2000u64;
+        let g_pd3 = [pde_vid(0x2000), 0, 0, 0];
+        let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
+            g_pd2: [0; 512],
+            g_pd1: [0; 512],
+            g_pd0: [0; 512],
+            g_sml: [0; 512],
+            g_big: [0; 32],
+            tmp_big: [0; 32],
+        };
+
+        // Twice: the second pass must reuse the split tables unchanged.
+        for _ in 0..2 {
+            let r = vas_mirror_pd3_v1(
+                &mut backend,
+                sl,
+                0x1000,
+                false,
+                &g_pd3,
+                &[inst_a, inst_b],
+                &mut scratch,
+            );
+            assert!(r.ok);
+            let pd0_h = &backend.pool[backend.nodes[&(0x4000, false, 0)]].host_entries;
+            assert_eq!(pd0_h[0], 0);
+            assert_ne!(pd0_h[1], 0);
+            assert_eq!(host_pa(pd0_h[2]), sl.base + 0x0040_0000);
+            assert_eq!(pd0_h[2] & RO, 0);
+            assert_eq!(pd0_h[3], 0);
+            assert_eq!(pd0_h[4], 0);
+            assert_ne!(pd0_h[5], 0);
+            let split_2m = &backend.pool[backend.nodes[&(0x4001, false, 4)]].host_entries;
+            for (j, &e) in split_2m.iter().enumerate() {
+                let pa = 0x0020_0000 + (j as u64) * PAGE_4K;
+                assert_eq!(host_pa(e), sl.base + pa);
+                assert_eq!(e & RO != 0, pa == inst_a);
+            }
+            let split_64k = &backend.pool[backend.nodes[&(0x4021, false, 4)]].host_entries;
+            for (j, &e) in split_64k.iter().take(32).enumerate() {
+                let pa = 0x0060_0000 + (j as u64) * PAGE_4K;
+                assert_eq!(host_pa(e), sl.base + pa);
+                assert_eq!(e & RO != 0, pa == inst_b);
+            }
+            assert_eq!(split_64k[32], 0);
+            // What the module does after it changes the set of instance blocks.
+            backend.pool[backend.nodes[&(0x4000, false, 0)]].child_dirty = true;
+        }
+
+        // The channel is freed: its split table is invalidated, the leaf rejoins.
+        let synth = backend.nodes[&(0x4001, false, 4)];
+        backend.pool[synth].hash_valid = false;
+        for (pa, lvl) in [(0x2000, 2 | PT_LEVEL_SHADOW_HOLE_BIT), (0x3000, 1), (0x4000, 0)] {
+            backend.pool[backend.nodes[&(pa, false, lvl)]].child_dirty = true;
+        }
+        let r = vas_mirror_pd3_v1(&mut backend, sl, 0x1000, false, &g_pd3, &[inst_b], &mut scratch);
+        assert!(r.ok);
+        let pd0_h = &backend.pool[backend.nodes[&(0x4000, false, 0)]].host_entries;
+        assert_eq!(host_pa(pd0_h[0]), sl.base + 0x0020_0000);
+        assert_eq!(pd0_h[0] & RO, 0);
+        assert_eq!(pd0_h[1], 0);
     }
 
     #[test]
