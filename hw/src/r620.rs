@@ -63,6 +63,10 @@ const CHAN_PARAMS: usize = 376;
 const CHAN_PARAMS_570: usize = 368;
 
 const RUSD_INIT: u32 = 0x2080_0afe;
+/// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION`; the event number is its first field.
+const EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
+/// `NV2080_NOTIFIERS_MAXCOUNT` of 570.
+const NOTIFIERS_570: u32 = 197;
 const PCE_CONFIG: u32 = 0x2080_2a0f;
 const NVENC_CAPS: u32 = 0x0080_1b02;
 const DEVICE_INFO: u32 = 0x2080_1112;
@@ -803,7 +807,11 @@ fn local_ctrl_status(cmd: u32, params: &[u8]) -> Option<u32> {
         // unknown, and the C module never forwards them either.
         || cmd & 0xffff_ff00 == 0x2080_a600
         // bInit is false: the guest releases its shared data page.
-        || (cmd == RUSD_INIT && params.first() == Some(&0));
+        || (cmd == RUSD_INIT && params.first() == Some(&0))
+        // An event that 570 does not have and so never raises. The guest
+        // unloads if it cannot subscribe to it.
+        || (cmd == EVENT_SET_NOTIFICATION
+            && rd_u32(params, 0).is_some_and(|event| event >= NOTIFIERS_570));
     local.then_some(0)
 }
 

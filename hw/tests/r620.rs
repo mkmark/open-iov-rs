@@ -512,3 +512,17 @@ fn continuation_length() {
     assert_eq!(request_len(CONTROL, &first[..200]), 200);
     assert_eq!(request_len(ALLOC, &first), MAX_PAYLOAD);
 }
+
+#[test]
+fn events_unknown_to_570_are_accepted_locally() {
+    let mut out = vec![0u8; 65536];
+    let mut g = control(0x2080_0301, 20);
+    put32(&mut g, 40, 202); // GPU_RESET_REQUIRED
+    assert_eq!(translate_request(CONTROL, &mut g, &mut out), Some(RequestAction::Reply));
+    assert_eq!(get32(&g, 12), 0);
+    put32(&mut g, 40, 196);
+    assert_eq!(
+        translate_request(CONTROL, &mut g, &mut out),
+        Some(RequestAction::Forward { len: 24 + 20 })
+    );
+}
