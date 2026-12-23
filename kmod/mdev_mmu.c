@@ -724,6 +724,11 @@ static int32_t mdev_vas_acquire_cb(void *ctx, uint64_t guest_pa, uint32_t is_sys
 	out_info->gcopy_valid = node->gcopy_valid ? 1u : 0u;
 	out_info->hash_valid = node->hash_valid ? 1u : 0u;
 	out_info->reserved_slot = node->reserved_slot;
+	/* With real FB the firmware's server PDE is VID_MEM: a SYS_COH PDE in the
+	 * reserved PD1 slot is our own mirror and must keep being walked. */
+	if (!mdev_is_zero_fb(m) && (level & 0x7fu) == 1u && node->reserved_slot >= 0 &&
+	    (((const u64 *)node->cpu)[node->reserved_slot] & 6ULL) == 4ULL)
+		out_info->reserved_slot = -1;
 	out_info->last_hash = node->last_hash;
 	return 0;
 }

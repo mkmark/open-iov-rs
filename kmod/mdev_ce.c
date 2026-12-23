@@ -2312,6 +2312,10 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		(void)vgpu_ce_batch_finish_v1(m->ce_batch_state, &sum,
 					      m->ce_batch_dirty_pages, ARRAY_SIZE(m->ce_batch_dirty_pages),
 					      m->ce_batch_miss_vas, ARRAY_SIZE(m->ce_batch_miss_vas));
+		/* An unmapped DST_VIRT is tracked by its miss VAs; it needs no full resync. */
+		if (sum.miss_va_cnt > 0u && sum.miss_va_cnt < ARRAY_SIZE(m->ce_batch_miss_vas) &&
+		    sum.dirty_cnt < ARRAY_SIZE(m->ce_batch_dirty_pages))
+			sum.batch_dirty_full = 0u;
 		atomic64_inc(&m->prof_ce_ops);
 		atomic64_add(ktime_get_ns() - ce_t0, &m->prof_ce_ns);
 
@@ -2495,7 +2499,9 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			/* Copy bounded dirty-page summary into ticket-owned storage BEFORE
 			 * unlocking chan_lock so another channel's scan can NEVER clobber
 			 * our dirty set; fall back conservatively to full resync on overflow. */
-			if (sum.batch_dirty_full || sum.miss_va_cnt > 0u ||
+			for (di = 0; di < sum.miss_va_cnt; di++)
+				mdev_mark_va_path_dirty(m, ch, m->ce_batch_miss_vas[di]);
+			if (sum.batch_dirty_full ||
 			    sum.dirty_cnt > ARRAY_SIZE(sc->staged_dirty_pages)) {
 				sc->staged_dirty_full = true;
 				sc->staged_dirty_cnt = 0u;
