@@ -875,6 +875,7 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 	 * unrelated channel buffers), when overlapping an existing run_rb span, or
 	 * when overlapping an active VFIO unmap invalidation window (Astra R8 #10). */
 	if (!mdev_is_zero_fb(m) &&
+	    m->run_fail[(base2m >> 21) & 1023u] != (base2m | 1ULL) &&
 	    !mdev_run_rb_overlaps_locked(m, base2m, base2m + (2ULL << 20)) &&
 	    !(m->unmap_inval_active &&
 	      mdev_interval_overlaps(base2m, base2m + (2ULL << 20),
@@ -931,6 +932,9 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 									atomic64_inc(&m->prof_large_sys_ok);
 									return 0;
 								}
+								/* Without IOMMU translation scattered pages never merge:
+								 * do not pin 512 pages again for each 4 KiB page. */
+								m->run_fail[(base2m >> 21) & 1023u] = base2m | 1ULL;
 								dma_unmap_sgtable(&d->pdev->dev, &re->sgt,
 										  DMA_BIDIRECTIONAL, 0);
 							}
