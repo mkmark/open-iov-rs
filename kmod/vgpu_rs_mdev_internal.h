@@ -247,6 +247,8 @@ struct vgpu_rs_mdev {
 	struct vgpu_bar1_sync_state bar1_sync;
 	atomic_t doorbell_seen;
 	u64 last_doorbell_ns;   /* opens the fast non-stall interrupt poll window */
+	u64 last_nonstall_inj_ns; /* bar0_lock: last MSI-X sent for LEAF[0..1] */
+	bool nonstall_inj_held;   /* bar0_lock: an MSI-X was held back since then */
 	bool irq_poll_hot;      /* GSP thread is inside that window */
 
 	/* Per-VM pinned guest sysmem pages (O(1) hash table + O(log N) range RB-trees) */
@@ -899,6 +901,7 @@ bool guest_free_all_root_clients(struct vgpu_rs_mdev *m);
 void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m);
 int vgpu_rs_gsp_thread(void *data);
 void mdev_note_doorbell(struct vgpu_rs_mdev *m);
+void mdev_nonstall_rearm(struct vgpu_rs_mdev *m, u64 min_age_ns);
 
 /* Defined in mdev_bar.c */
 void mdev_init_pci_cfg(struct vgpu_rs_mdev *m);
