@@ -61,6 +61,10 @@ MODULE_PARM_DESC(boot_gsp, "Boot real GSP-RM to INIT_DONE (default 0: read-only 
 static bool rebar_bar1 = true;
 module_param(rebar_bar1, bool, 0444);
 
+static bool perf_boost;
+module_param(perf_boost, bool, 0444);
+MODULE_PARM_DESC(perf_boost, "Hold a discrete GPU in P0 with the PCIe link at full speed while loaded (more idle power; default 0)");
+
 static bool gb10_clk_boost = true;
 module_param(gb10_clk_boost, bool, 0444);
 MODULE_PARM_DESC(gb10_clk_boost, "Boost GB20B SoC GPC/SYS/UPROC/NVD clocks & ICC bandwidth to Fmax on claim (default 1)");
@@ -1306,6 +1310,25 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 	return rc;
 }
 
+/* NV2080_CTRL_CMD_PERF_BOOST: CMD_BOOST_TO_MAX without a time limit, or CMD_CLEAR */
+static void vgpu_rs_perf_boost(struct vgpu_rs_dev *d, bool on)
+{
+	u8 req[32] = {}, rsp[64] = {};
+	u32 res = 0;
+	size_t len = 0;
+	int rc;
+
+	put_unaligned_le32(d->host_client, req + 0);
+	put_unaligned_le32(d->host_subdevice, req + 4);
+	put_unaligned_le32(0x20800a9au, req + 8); /* INTERNAL_PERF_BOOST_SET_2X */
+	put_unaligned_le32(8u, req + 16);
+	put_unaligned_le32(on ? 2u : 0u, req + 24);
+	put_unaligned_le32(on ? 0xffffffffu : 0u, req + 28);
+	rc = vgpu_rs_host_raw_rpc(d, 76u, req, sizeof(req), &res, rsp, sizeof(rsp), &len);
+	pr_info("vgpu_rs: perf boost %s rc=%d rpc=0x%x status=0x%x\n", on ? "on" : "off",
+		rc, res, len >= 16u ? get_unaligned_le32(rsp + 12) : 0xffffffffu);
+}
+
 int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
 			      u32 h_dev, u32 h_subdev)
 {
@@ -1403,6 +1426,8 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 	if (READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_CONFIRMED || !d->gsp_booted)
 		return 0;
 
+	if (perf_boost && d->host_client && d->chip.memory_model != VGPU_MEM_MODEL_UNIFIED_0FB)
+		vgpu_rs_perf_boost(d, false);
 	if (d->host_client && d->rpc_tx_buf && d->rpc_rx_buf) {
 		int32_t frc = vgpu_rm_free_object(&d->boot, &mmio, &clk, &qops,
 						  d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
@@ -1617,6 +1642,9 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 			return rc;
 		return 0;
 	}
+
+	if (perf_boost)
+		vgpu_rs_perf_boost(d, true);
 
 	rc = vgpu_rm_get_fb_regions(&d->boot, &mmio, &clk, &qops,
 				    d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
