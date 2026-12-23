@@ -1860,7 +1860,7 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 	dma_wmb();
 	WRITE_ONCE(((u32 *)sc->hw_userd_cpu)[0x8c / 4], hw_put);
 	wmb();
-	atomic_set(&m->doorbell_seen, 1);
+	mdev_note_doorbell(m);
 	vgpu_rs_phys_write32(d, d->chip.reg_vf_doorbell, host_tok);
 	return true;
 }

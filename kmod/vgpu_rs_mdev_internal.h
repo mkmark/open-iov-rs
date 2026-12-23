@@ -243,6 +243,8 @@ struct vgpu_rs_mdev {
 	spinlock_t bar1_sync_lock;
 	struct vgpu_bar1_sync_state bar1_sync;
 	atomic_t doorbell_seen;
+	u64 last_doorbell_ns;   /* opens the fast non-stall interrupt poll window */
+	bool irq_poll_hot;      /* GSP thread is inside that window */
 
 	/* Per-VM pinned guest sysmem pages (O(1) hash table + O(log N) range RB-trees) */
 	struct mutex pin_lock;
@@ -891,6 +893,7 @@ extern struct vgpu_golden_buf g_golden_bufs[3];
 bool guest_free_all_root_clients(struct vgpu_rs_mdev *m);
 void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m);
 int vgpu_rs_gsp_thread(void *data);
+void mdev_note_doorbell(struct vgpu_rs_mdev *m);
 
 /* Defined in mdev_bar.c */
 void mdev_init_pci_cfg(struct vgpu_rs_mdev *m);

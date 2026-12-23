@@ -751,7 +751,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 						    vgpu_chan_submit_commit_doorbell(&ch->submit, &tk) == 1u) {
 							if (ch->is_ce_chan || ch->is_phys_ce || ce_did_phys)
 								ch->ce_ever_rung = true;
-							atomic_set(&m->doorbell_seen, 1);
+							mdev_note_doorbell(m);
 							vgpu_rs_phys_write32(d, d->chip.reg_vf_doorbell, host_tok);
 							committed = true;
 						} else {
@@ -914,7 +914,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 					pch->ce_dirty_state = 1u;
 					overlay_seq = 0ULL;
 				}
-				atomic_set(&m->doorbell_seen, 1);
+				mdev_note_doorbell(m);
 				vgpu_rs_phys_write32(d, d->chip.reg_vf_doorbell, host_tok);
 				pre_committed = true;
 			} else {

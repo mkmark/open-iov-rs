@@ -3097,6 +3097,66 @@ static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 	spin_unlock_irqrestore(&g_nonstall_lock, flags);
 }
 
+/* The physical non-stall interrupts are polled, not taken as an MSI. A guest
+ * that sleeps on a completion interrupt (Windows does for small copies) would
+ * wait for the next 1 ms pass, so poll quickly for a short time after every
+ * doorbell. The 1 ms pass still catches work that takes longer. */
+#define VGPU_IRQ_POLL_WINDOW_NS (2u * NSEC_PER_MSEC)
+
+static unsigned int irq_poll_us = 25;
+module_param(irq_poll_us, uint, 0644);
+MODULE_PARM_DESC(irq_poll_us, "Completion interrupt poll interval in us for 2 ms after a doorbell (0: only the 1 ms pass; default 25)");
+
+static bool mdev_irq_poll_due(struct vgpu_rs_mdev *m)
+{
+	return READ_ONCE(irq_poll_us) != 0u && READ_ONCE(m->queue_linked) &&
+	       ktime_get_ns() - READ_ONCE(m->last_doorbell_ns) < VGPU_IRQ_POLL_WINDOW_NS;
+}
+
+/* Call right before ringing a physical doorbell. */
+void mdev_note_doorbell(struct vgpu_rs_mdev *m)
+{
+	atomic_set(&m->doorbell_seen, 1);
+	WRITE_ONCE(m->last_doorbell_ns, ktime_get_ns());
+	/* Pairs with the barrier in mdev_irq_poll_fast(). */
+	smp_mb();
+	if (!READ_ONCE(m->irq_poll_hot) && READ_ONCE(irq_poll_us) != 0u)
+		wake_up_interruptible(&m->gsp_wq);
+}
+
+static bool mdev_gsp_work_pending(struct vgpu_rs_mdev *m)
+{
+	return kthread_should_stop() || atomic_xchg(&m->gsp_kick, 0) ||
+	       READ_ONCE(m->reset_req_gen) > READ_ONCE(m->reset_done_gen) ||
+	       READ_ONCE(m->pending_rmargs_gpa) != 0;
+}
+
+/* Poll quickly until the window closes, other work arrives, or the 1 ms pass is
+ * due. Returns true if the caller must run its full pass now. */
+static bool mdev_irq_poll_fast(struct vgpu_rs_mdev *m)
+{
+	u64 end = ktime_get_ns() + NSEC_PER_MSEC;
+	bool ran = false;
+
+	WRITE_ONCE(m->irq_poll_hot, true);
+	/* Pairs with the barrier in mdev_note_doorbell(). */
+	smp_mb();
+	while (mdev_irq_poll_due(m)) {
+		ktime_t t = ns_to_ktime((u64)clamp(READ_ONCE(irq_poll_us), 5u, 1000u) *
+					NSEC_PER_USEC);
+
+		ran = true;
+		if (wait_event_interruptible_hrtimeout(m->gsp_wq,
+						       mdev_gsp_work_pending(m), t) != -ETIME)
+			break;
+		mdev_poll_phys_nonstall_irqs(m->parent);
+		if (ktime_get_ns() >= end)
+			break;
+	}
+	WRITE_ONCE(m->irq_poll_hot, false);
+	return ran;
+}
+
 int vgpu_rs_gsp_thread(void *data)
 {
 	struct vgpu_rs_mdev *m = data;
@@ -3107,6 +3167,8 @@ int vgpu_rs_gsp_thread(void *data)
 		g_active_mdevs[m->vm_id] = m;
 	spin_unlock_irqrestore(&g_nonstall_lock, ns_flags);
 
+	/* The default 50 us slack would triple the fast poll interval. */
+	current->timer_slack_ns = 1000;
 	pr_info("vgpu_rs[vm%u]: GSP proxy kthread started\n", m->vm_id);
 	while (!kthread_should_stop()) {
 		unsigned long bflags;
@@ -3214,13 +3276,12 @@ int vgpu_rs_gsp_thread(void *data)
 			mdev_reap_all_shadows(m);
 		}
 
-		wait_event_interruptible_timeout(
-			m->gsp_wq,
-			kthread_should_stop() ||
-			atomic_xchg(&m->gsp_kick, 0) ||
-			READ_ONCE(m->reset_req_gen) > READ_ONCE(m->reset_done_gen) ||
-			READ_ONCE(m->pending_rmargs_gpa) != 0,
-			msecs_to_jiffies(1));
+		if (mdev_irq_poll_fast(m))
+			continue;
+		wait_event_interruptible_timeout(m->gsp_wq,
+						 mdev_gsp_work_pending(m) ||
+						 mdev_irq_poll_due(m),
+						 msecs_to_jiffies(1));
 	}
 	spin_lock_irqsave(&g_nonstall_lock, ns_flags);
 	if (m->vm_id < ARRAY_SIZE(g_active_mdevs) && g_active_mdevs[m->vm_id] == m)
