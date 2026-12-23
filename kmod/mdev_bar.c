@@ -19,11 +19,11 @@ void mdev_init_pci_cfg(struct vgpu_rs_mdev *m)
 	u16 sdev = d && d->chip_detected ? d->chip.guest_pci_subsys_device : 0x4044u;
 	u8 rev = d && d->chip_detected ? d->chip.guest_pci_rev : 0xa1u;
 
-	/* For sibling GA10x/GB20x SKUs beyond the three pinned baseline profiles,
+	/* For all GPUs except the pinned GB202 and GB20B baseline profiles,
 	 * reflect the host board's real PCI subsystem IDs and revision so AIB/laptop
 	 * guest drivers match their real INF/VBIOS cleanly. */
 	if (d && d->chip_detected && d->pdev &&
-	    dev != 0x2204u && dev != 0x2b85u && dev != 0x2e12u) {
+	    dev != 0x2b85u && dev != 0x2e12u) {
 		if (d->pdev->subsystem_vendor)
 			sven = d->pdev->subsystem_vendor;
 		if (d->pdev->subsystem_device)
