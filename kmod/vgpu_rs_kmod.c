@@ -42,6 +42,10 @@
 #else
 #include <asm/unaligned.h>
 #endif
+#ifdef CONFIG_X86_64
+#include <asm/fpu/api.h>
+#endif
+
 #include "mdev_compat.h"
 #include "vgpu_rs_kmod.h"
 #include "vgpu_rs_fault_test.h"
@@ -1035,6 +1039,31 @@ static int stage_booter_dma(struct vgpu_rs_dev *d, const struct firmware *fw,
 	return 0;
 }
 
+#ifdef CONFIG_X86_64
+/* Read whole 64-byte lines through a write-combined mapping. MOVNTDQA fetches a
+ * line per PCIe read, where readq() costs a round trip per 8 bytes. Call it
+ * between kernel_fpu_begin() and kernel_fpu_end(). The fences drop lines that
+ * were fetched before, possibly through another window position. */
+static void vgpu_rs_read_wc_lines(void *dst, const void __iomem *src, size_t len)
+{
+	u8 *d = dst;
+	const u8 *s = (const u8 __force *)src;
+
+	mb();
+	for (; len >= 64u; len -= 64u, s += 64, d += 64)
+		asm volatile("movntdqa   (%[s]), %%xmm0\n"
+			     "movntdqa 16(%[s]), %%xmm1\n"
+			     "movntdqa 32(%[s]), %%xmm2\n"
+			     "movntdqa 48(%[s]), %%xmm3\n"
+			     "movdqu %%xmm0,   (%[d])\n"
+			     "movdqu %%xmm1, 16(%[d])\n"
+			     "movdqu %%xmm2, 32(%[d])\n"
+			     "movdqu %%xmm3, 48(%[d])\n"
+			     : : [s] "r" (s), [d] "r" (d) : "memory");
+	mb();
+}
+#endif
+
 /* -------------------------------------------------------------------------
  * Exported host GPU helpers for vgpu_rs_mdev.c
  * ------------------------------------------------------------------------- */
@@ -1079,7 +1108,14 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 		size_t win_avail = 0x100000u - win_off;
 		size_t chunk = min_t(size_t, len - done, min_t(size_t, win_avail, 4096u));
 		size_t remain = chunk;
+		bool lines = false;
 
+#ifdef CONFIG_X86_64
+		lines = !write && READ_ONCE(d->pramin_burst) && chunk >= 64u &&
+			(win_off & 63u) == 0u && !irqs_disabled() && irq_fpu_usable();
+		if (lines)
+			kernel_fpu_begin();
+#endif
 		spin_lock_irqsave(&d->pramin_lock, flags);
 		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
 			u32 win_reg = d->chip.reg_pbus_bar0_window;
@@ -1091,12 +1127,26 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 			if (rd_win != reg_val) {
 				d->pramin_win_valid = false;
 				spin_unlock_irqrestore(&d->pramin_lock, flags);
+#ifdef CONFIG_X86_64
+				if (lines)
+					kernel_fpu_end();
+#endif
 				return -EIO;
 			}
 			d->pramin_win_cur = reg_val;
 			d->pramin_win_valid = true;
 		}
 
+#ifdef CONFIG_X86_64
+		if (lines) {
+			size_t n = chunk & ~(size_t)63u;
+
+			vgpu_rs_read_wc_lines(p + done, d->pramin_wc + win_off, n);
+			done += n;
+			win_off += (u32)n;
+			remain -= n;
+		}
+#endif
 		while (remain > 0) {
 			if (remain >= 8 && (win_off & 7u) == 0) {
 				if (write) {
@@ -1147,8 +1197,60 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 			rmb();
 		}
 		spin_unlock_irqrestore(&d->pramin_lock, flags);
+#ifdef CONFIG_X86_64
+		if (lines)
+			kernel_fpu_end();
+#endif
 	}
 	return 0;
+}
+
+/* Use burst reads only if the window answers them with the right data. Tested on
+ * two pages 1 MiB apart at `fb_off`, which no guest owns yet. */
+static void vgpu_rs_probe_pramin_burst(struct vgpu_rs_dev *d, u64 fb_off)
+{
+#ifdef CONFIG_X86_64
+	u32 *want, *got, page, i;
+	u64 t_word = 0, t_line = 0, t;
+	bool same = true;
+
+	if (!boot_cpu_has(X86_FEATURE_XMM4_1))
+		return;
+	want = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	got = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	for (page = 0; want && got && same && page < 4u; page++) {
+		u64 pa = fb_off + (page & 1u) * 0x100000ULL;
+
+		for (i = 0; i < PAGE_SIZE / 4u; i++)
+			want[i] = (page + 1u) * 0x9e3779b9u * (i + 1u);
+		if (vgpu_rs_phys_vram_rw(d, pa, want, PAGE_SIZE, true)) {
+			same = false;
+			break;
+		}
+		t = ktime_get_ns();
+		same = !vgpu_rs_phys_vram_rw(d, pa, got, PAGE_SIZE, false) &&
+		       !memcmp(want, got, PAGE_SIZE);
+		t_word += ktime_get_ns() - t;
+		memset(got, 0, PAGE_SIZE);
+		WRITE_ONCE(d->pramin_burst, true);
+		t = ktime_get_ns();
+		same = same && !vgpu_rs_phys_vram_rw(d, pa, got, PAGE_SIZE, false) &&
+		       !memcmp(want, got, PAGE_SIZE);
+		t_line += ktime_get_ns() - t;
+		WRITE_ONCE(d->pramin_burst, false);
+	}
+	if (want && got) {
+		memset(want, 0, PAGE_SIZE);
+		(void)vgpu_rs_phys_vram_rw(d, fb_off, want, PAGE_SIZE, true);
+		(void)vgpu_rs_phys_vram_rw(d, fb_off + 0x100000ULL, want, PAGE_SIZE, true);
+		WRITE_ONCE(d->pramin_burst, same && t_line < t_word);
+		pr_info("vgpu_rs: VRAM window burst reads %s (4 KiB in %llu ns, without %llu ns)\n",
+			d->pramin_burst ? "on" : same ? "off, not faster" : "off, wrong data",
+			t_line / 4u, t_word / 4u);
+	}
+	kfree(want);
+	kfree(got);
+#endif
 }
 
 /* Real physical VRAM zero-fill over PRAMIN WC window + hardware readback verification.
@@ -1765,6 +1867,8 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	d->fb_bytes = fb_bytes;
 	d->usable_base = usable_base;
 	d->usable_size = usable_size;
+	if (usable_size >= 0x200000ULL)
+		vgpu_rs_probe_pramin_burst(d, usable_base);
 
 	d->fbheap = kvzalloc(vgpu_fbheap_storage_size(), GFP_KERNEL);
 	d->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);

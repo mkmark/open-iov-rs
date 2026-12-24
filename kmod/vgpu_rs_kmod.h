@@ -177,6 +177,7 @@ struct vgpu_rs_dev {
 	spinlock_t pramin_lock;
 	u32 pramin_win_cur;
 	bool pramin_win_valid;
+	bool pramin_burst;	/* 64-byte reads through pramin_wc work */
 	u8 *rpc_tx_buf;
 	u8 *rpc_rx_buf;
 	struct vgpu_gsp_static_info static_info;
