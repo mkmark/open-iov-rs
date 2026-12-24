@@ -19,6 +19,7 @@
     clippy::similar_names
 )]
 
+use crate::guest_event::tag_event_ptr;
 use vgpu_core::allowlist::{
     Action, PolicyMode, classify_deferred_icmd, classify_internal_ctrl, decide_rpc_fn,
 };
@@ -453,14 +454,29 @@ fn remap_guest_non_internal<O: RpcMedOps>(ops: &mut O, h: u32) -> Option<u32> {
 
 /// `NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS`
 const FIFO_DISABLE_CHANNELS: u32 = 0x2080_110b;
+/// `pRunlistPreemptEvent` in its parameters, in front of `hClientList`.
+const DISABLE_CHANNELS_EVENT: usize = 16;
 /// `hClientList` in its parameters, after `numChannels` at 4.
 const DISABLE_CHANNELS_CLIENTS: usize = 24;
 /// Entries of `hClientList` and of `hChannelList` behind it.
 const DISABLE_CHANNELS_MAX: usize = 64;
 
 /// Put host client handles into the `hClientList` of a [`FIFO_DISABLE_CHANNELS`]
-/// request. Returns `false` if the list is malformed or names a foreign client.
-fn remap_channel_list_clients<O: RpcMedOps>(ops: &mut O, tx: &mut [u8], params: usize) -> bool {
+/// request and mark its event pointer with the VM. Returns `false` if the list is
+/// malformed or names a foreign client, or if the event is not a pointer.
+fn remap_disable_channels<O: RpcMedOps>(
+    vm_id: u32,
+    ops: &mut O,
+    tx: &mut [u8],
+    params: usize,
+) -> bool {
+    let event = params.saturating_add(DISABLE_CHANNELS_EVENT);
+    let Some(tagged) = rd_u64(tx, event).and_then(|p| tag_event_ptr(vm_id, p)) else {
+        return false;
+    };
+    if !wr_u64(tx, event, tagged) {
+        return false;
+    }
     let list = params.saturating_add(DISABLE_CHANNELS_CLIENTS);
     if tx.len() < list.saturating_add(DISABLE_CHANNELS_MAX.saturating_mul(8)) {
         return false;
@@ -2056,7 +2072,7 @@ fn handle_rm_control<O: RpcMedOps>(
 
     // 3b. FIFO_DISABLE_CHANNELS (0x2080110b): a list of client handles, one per channel.
     if cmd == FIFO_DISABLE_CHANNELS
-        && !remap_channel_list_clients(ops, tx_slice, ctrl_hdr)
+        && !remap_disable_channels(cfg.vm_id, ops, tx_slice, ctrl_hdr)
     {
         ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
         return;
@@ -2370,9 +2386,10 @@ fn handle_rm_control<O: RpcMedOps>(
         );
     }
     if cmd == FIFO_DISABLE_CHANNELS {
-        // Give the guest its own client handles back.
-        let lo = ctrl_hdr.saturating_add(DISABLE_CHANNELS_CLIENTS);
-        let hi = lo
+        // Give the guest its own event pointer and client handles back.
+        let lo = ctrl_hdr.saturating_add(DISABLE_CHANNELS_EVENT);
+        let hi = ctrl_hdr
+            .saturating_add(DISABLE_CHANNELS_CLIENTS)
             .saturating_add(DISABLE_CHANNELS_MAX.saturating_mul(4))
             .min(rsp_slice.len());
         if let (Some(dst), Some(src)) = (rsp_slice.get_mut(lo..hi), req.get(lo..hi)) {
@@ -3074,6 +3091,8 @@ mod tests {
         let _ = wr_u32(&mut req, 8, FIFO_DISABLE_CHANNELS);
         let _ = wr_u32(&mut req, 16, 536);
         let _ = wr_u32(&mut req, 24 + 4, 1); // numChannels
+        let event = 24 + DISABLE_CHANNELS_EVENT;
+        let _ = wr_u64(&mut req, event, 0xffff_8000_1234_5678);
         let list = 24 + DISABLE_CHANNELS_CLIENTS;
         let _ = wr_u32(&mut req, list, 0xc1d0_0001);
         mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 1, &req, &mut tx, &mut rsp);
@@ -3082,6 +3101,8 @@ mod tests {
         // The host saw its own handle, the guest gets back the one it sent.
         assert_eq!(rd_u32(&tx, list), Some(0xc1a2_0001));
         assert_eq!(rd_u32(&ops.last_rsp, list), Some(0xc1d0_0001));
+        assert_eq!(rd_u64(&tx, event), tag_event_ptr(cfg.vm_id, 0xffff_8000_1234_5678));
+        assert_eq!(rd_u64(&ops.last_rsp, event), Some(0xffff_8000_1234_5678));
 
         // More entries than the list holds, or a handle of the host's own.
         for (count, client) in [(65u32, 0xc1d0_0001u32), (1, 0xc1d0_dead)] {
