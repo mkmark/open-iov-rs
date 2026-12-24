@@ -43,8 +43,13 @@ void mdev_init_pci_cfg(struct vgpu_rs_mdev *m)
 	cfg[0x04] = 0x07;
 	cfg[0x06] = 0x10;
 
-	/* Revision, Class 03:00:00 (VGA compatible controller) */
+	/* Revision, Class 03:02:00 (3D controller), as on boards without display
+	 * outputs. The guest has no display engine (NV_FUSE_STATUS_OPT_DISPLAY = 1).
+	 * With the VGA class the Windows driver still offers a screen, on which a
+	 * page flip never completes: Windows resets the driver after 2 s and stops
+	 * with bugcheck 0x116 as soon as this is the only screen. */
 	cfg[0x08] = rev;
+	cfg[0x0a] = 0x02;
 	cfg[0x0b] = 0x03;
 	cfg[0x0c] = 0x10; /* Cache line size */
 

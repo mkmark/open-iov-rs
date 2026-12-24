@@ -32,6 +32,7 @@ Full production bringup of **Windows Server 2022 Evaluation (Desktop Experience)
 
 3. **Displayless Multi-VM Mediation (`0xc670`/`0xc67d`/`0xc372` + `NV_FUSE_STATUS_OPT_DISPLAY`):**
    - Emulates `NV_FUSE_STATUS_OPT_DISPLAY = 1` and cleanly returns `NV_ERR_NOT_SUPPORTED (0x56)` on displayless control/alloc calls so both Linux `570.144` and Windows `572.83` operate cleanly as multi-VM render/compute GPUs without contending on the physical Display Engine.
+   - The PCI class is `0302` (3D controller). With the VGA class `0300` the Windows driver still offers a screen without a display engine behind it; page flips on it never complete, and Windows stops with bugcheck `0x116` once it is the only screen.
 
 4. **Windows WDDM RPC & Interrupt Support:**
    - **Subtree 0 non-stall engine IRQ forwarding (`0x00b81000`/`0x00b81004`):** Routes GR0/CE completion interrupts cleanly through the Verus-verified `GuestBar0Model` to MSI-X vector 0 for active VMs.
