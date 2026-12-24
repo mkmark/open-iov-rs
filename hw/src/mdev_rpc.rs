@@ -451,6 +451,38 @@ fn remap_guest_non_internal<O: RpcMedOps>(ops: &mut O, h: u32) -> Option<u32> {
     if rh == 0 { None } else { Some(rh) }
 }
 
+/// `NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS`
+const FIFO_DISABLE_CHANNELS: u32 = 0x2080_110b;
+/// `hClientList` in its parameters, after `numChannels` at 4.
+const DISABLE_CHANNELS_CLIENTS: usize = 24;
+/// Entries of `hClientList` and of `hChannelList` behind it.
+const DISABLE_CHANNELS_MAX: usize = 64;
+
+/// Put host client handles into the `hClientList` of a [`FIFO_DISABLE_CHANNELS`]
+/// request. Returns `false` if the list is malformed or names a foreign client.
+fn remap_channel_list_clients<O: RpcMedOps>(ops: &mut O, tx: &mut [u8], params: usize) -> bool {
+    let list = params.saturating_add(DISABLE_CHANNELS_CLIENTS);
+    if tx.len() < list.saturating_add(DISABLE_CHANNELS_MAX.saturating_mul(8)) {
+        return false;
+    }
+    let count = rd_u32(tx, params.saturating_add(4))
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(usize::MAX);
+    if count > DISABLE_CHANNELS_MAX {
+        return false;
+    }
+    let mut k = 0usize;
+    while k < count {
+        let off = list.saturating_add(k.saturating_mul(4));
+        let Some(host) = rd_u32(tx, off).and_then(|h| remap_guest_non_internal(ops, h)) else {
+            return false;
+        };
+        let _ = wr_u32(tx, off, host);
+        k = k.saturating_add(1);
+    }
+    true
+}
+
 /// Translate one 24-byte `NV_MEMORY_DESC_PARAMS` in place (`replaces mdev_translate_mem_desc`).
 fn translate_mem_desc<O: RpcMedOps>(cfg: &RpcVmCfg, ops: &mut O, desc: &mut [u8]) -> bool {
     let (Some(base), Some(size), Some(aspace)) = (rd_u64(desc, 0), rd_u64(desc, 8), rd_u32(desc, 16))
@@ -2022,6 +2054,14 @@ fn handle_rm_control<O: RpcMedOps>(
         }
     }
 
+    // 3b. FIFO_DISABLE_CHANNELS (0x2080110b): a list of client handles, one per channel.
+    if cmd == FIFO_DISABLE_CHANNELS
+        && !remap_channel_list_clients(ops, tx_slice, ctrl_hdr)
+    {
+        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
+
     // 4. DEFERRED_API (0x50800101 / 0x50800102)
     if cmd == 0x5080_0101 || cmd == 0x5080_0102 {
         if tx_slice.len() < ctrl_hdr.saturating_add(48) {
@@ -2328,6 +2368,16 @@ fn handle_rm_control<O: RpcMedOps>(
             ctrl_hdr.saturating_add(saved_gr_hc_off),
             saved_gr_hc,
         );
+    }
+    if cmd == FIFO_DISABLE_CHANNELS {
+        // Give the guest its own client handles back.
+        let lo = ctrl_hdr.saturating_add(DISABLE_CHANNELS_CLIENTS);
+        let hi = lo
+            .saturating_add(DISABLE_CHANNELS_MAX.saturating_mul(4))
+            .min(rsp_slice.len());
+        if let (Some(dst), Some(src)) = (rsp_slice.get_mut(lo..hi), req.get(lo..hi)) {
+            dst.copy_from_slice(src);
+        }
     }
     if cmd == 0x90f1_0106 && saved_vas_cnt > 0 {
         let vas_base = ctrl_hdr.saturating_add(40);
@@ -3009,6 +3059,37 @@ mod tests {
         assert_eq!(ops.last_res, 0);
         assert_eq!(rd_u32(&ops.last_rsp, 60), Some(256));
         assert_eq!(rd_u64(&ops.last_rsp, 64), Some(0x1000_0000));
+    }
+
+    #[test]
+    fn disable_channels_maps_client_list() {
+        let cfg = test_cfg();
+        let mut ops = MockRpcOps::default();
+        let mut insts = [0u64; RPC_MAX_CHAN_INSTS];
+        let mut tx = [0u8; 1024];
+        let mut rsp = [0u8; 1024];
+        let mut req = [0u8; 24 + 536];
+        let _ = wr_u32(&mut req, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut req, 4, 0x1111);
+        let _ = wr_u32(&mut req, 8, FIFO_DISABLE_CHANNELS);
+        let _ = wr_u32(&mut req, 16, 536);
+        let _ = wr_u32(&mut req, 24 + 4, 1); // numChannels
+        let list = 24 + DISABLE_CHANNELS_CLIENTS;
+        let _ = wr_u32(&mut req, list, 0xc1d0_0001);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 1, &req, &mut tx, &mut rsp);
+        assert_eq!(ops.last_res, 0);
+        assert_eq!(ops.host_calls, 1);
+        // The host saw its own handle, the guest gets back the one it sent.
+        assert_eq!(rd_u32(&tx, list), Some(0xc1a2_0001));
+        assert_eq!(rd_u32(&ops.last_rsp, list), Some(0xc1d0_0001));
+
+        // More entries than the list holds, or a handle of the host's own.
+        for (count, client) in [(65u32, 0xc1d0_0001u32), (1, 0xc1d0_dead)] {
+            let _ = wr_u32(&mut req, 24 + 4, count);
+            let _ = wr_u32(&mut req, list, client);
+            mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 2, &req, &mut tx, &mut rsp);
+            assert_eq!(ops.host_calls, 1);
+        }
     }
 
     #[test]
