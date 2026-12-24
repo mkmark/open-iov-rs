@@ -1090,6 +1090,80 @@ void mdev_free_contig_by_dma(struct vgpu_rs_mdev *m, u64 dma)
 	}
 }
 
+static bool contig_owned_by(const struct vgpu_contig_entry *ce, u32 hc, u32 ho)
+{
+	return ce->owner.hc != 0u && ce->owner.hc == hc &&
+	       (ho == hc || ce->owner.ho == ho || ce->owner.hp == ho);
+}
+
+/* Does the guest object `ho` of client `hc` (the client itself if equal) own
+ * copies of guest buffers? */
+bool mdev_contig_has_owned(struct vgpu_rs_mdev *m, u32 hc, u32 ho)
+{
+	struct vgpu_contig_entry *ce;
+	bool found = false;
+
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry(ce, &m->contig_list, lnode) {
+		if (contig_owned_by(ce, hc, ho)) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&m->pin_lock);
+	return found;
+}
+
+static void mdev_free_contig_list(struct vgpu_rs_mdev *m, struct list_head *dead)
+{
+	struct vgpu_contig_entry *ce, *tmp;
+
+	list_for_each_entry_safe(ce, tmp, dead, lnode) {
+		list_del(&ce->lnode);
+		dma_free_coherent(&m->parent->pdev->dev, ce->size, ce->cpu, ce->dma);
+		kfree(ce);
+	}
+}
+
+/* Free the copies `ho` owns. Only after firmware confirmed its FREE and the
+ * GPU TLBs were flushed. */
+void mdev_free_contig_owned(struct vgpu_rs_mdev *m, u32 hc, u32 ho)
+{
+	struct vgpu_contig_entry *ce, *tmp;
+	LIST_HEAD(dead);
+
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry_safe(ce, tmp, &m->contig_list, lnode) {
+		if (contig_owned_by(ce, hc, ho)) {
+			list_move(&ce->lnode, &dead);
+			if (m->contig_buf_count > 0u)
+				m->contig_buf_count--;
+		}
+	}
+	mutex_unlock(&m->pin_lock);
+	mdev_free_contig_list(m, &dead);
+}
+
+/* Free the copies made for an ALLOC that firmware never saw or rejected. */
+void mdev_free_contig_by_tx(struct vgpu_rs_mdev *m, u64 tx_id)
+{
+	struct vgpu_contig_entry *ce, *tmp;
+	LIST_HEAD(dead);
+
+	if (tx_id == 0ULL)
+		return;
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry_safe(ce, tmp, &m->contig_list, lnode) {
+		if (ce->owner.tx_id == tx_id) {
+			list_move(&ce->lnode, &dead);
+			if (m->contig_buf_count > 0u)
+				m->contig_buf_count--;
+		}
+	}
+	mutex_unlock(&m->pin_lock);
+	mdev_free_contig_list(m, &dead);
+}
+
 void *mdev_find_contig_cpu_by_dma(struct vgpu_rs_mdev *m, u64 dma, size_t *out_sz)
 {
 	struct vgpu_contig_entry *ce;
@@ -1110,7 +1184,32 @@ void *mdev_find_contig_cpu_by_dma(struct vgpu_rs_mdev *m, u64 dma, size_t *out_s
 	return cpu;
 }
 
-static struct vgpu_contig_entry *mdev_alloc_contig_dma_entry(struct vgpu_rs_mdev *m, size_t size)
+/* The copy an owner already has of the same guest buffer: a channel group passes
+ * its method buffer again with each of its channels. */
+static bool mdev_find_contig_owned(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
+				   const struct vgpu_contig_owner *owner, u64 *out_dma)
+{
+	struct vgpu_contig_entry *ce;
+	bool found = false;
+
+	if (!owner || owner->hc == 0u)
+		return false;
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry(ce, &m->contig_list, lnode) {
+		if (ce->owner.hc == owner->hc && ce->owner.ho == owner->ho &&
+		    ce->gpa == gpa && ce->size == PAGE_ALIGN(size)) {
+			*out_dma = (u64)ce->dma;
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&m->pin_lock);
+	return found;
+}
+
+static struct vgpu_contig_entry *
+mdev_alloc_contig_dma_entry(struct vgpu_rs_mdev *m, u64 gpa, size_t size,
+			    const struct vgpu_contig_owner *owner)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_contig_entry *ce;
@@ -1136,6 +1235,9 @@ static struct vgpu_contig_entry *mdev_alloc_contig_dma_entry(struct vgpu_rs_mdev
 	ce->cpu = cpu;
 	ce->dma = dma;
 	ce->size = alen;
+	ce->gpa = gpa;
+	if (owner)
+		ce->owner = *owner;
 	mutex_lock(&m->pin_lock);
 	if (m->contig_buf_count >= VGPU_MDEV_MAX_CONTIG_BUFS) {
 		mutex_unlock(&m->pin_lock);
@@ -1282,7 +1384,8 @@ err_unpin:
 }
 
 int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
-				  const char *tag, bool record_alloc, u64 *out_dma)
+				  const char *tag, bool record_alloc,
+			   const struct vgpu_contig_owner *owner, u64 *out_dma)
 {
 	uint64_t first_pg = 0, npages = 0;
 	u64 p;
@@ -1329,11 +1432,14 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 			return -ENOMEM;
 		if (atomic_read(&m->open_count) <= 0)
 			return -EIO;
-		ce = mdev_alloc_contig_dma_entry(m, (size_t)size);
+		if (mdev_find_contig_owned(m, gpa, size, owner, out_dma))
+			return 0;
+		ce = mdev_alloc_contig_dma_entry(m, gpa, (size_t)size, owner);
 		if (!ce) {
 			/* Never fall back to non-contiguous hpa0 on allocation failure (Astra #10). */
-			pr_warn("vgpu_rs[vm%u]: %s non-contig SYSMEM sz=0x%llx coherent alloc FAILED\n",
-				m->vm_id, tag, size);
+			pr_warn_ratelimited("vgpu_rs[vm%u]: %s non-contig SYSMEM sz=0x%llx coherent alloc FAILED (%u in use)\n",
+					    m->vm_id, tag, size,
+					    READ_ONCE(m->contig_buf_count));
 			return -ENOMEM;
 		}
 		/* Copy existing guest bytes into coherent bounce buffer */

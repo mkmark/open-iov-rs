@@ -189,6 +189,15 @@ static inline unsigned long vgpu_pt_map_bit(u64 pa)
 	return (unsigned long)((pa >> 12) & (VGPU_PT_MAP_BITS - 1u));
 }
 
+/* Guest object a copy of a guest buffer belongs to. `hc` 0: no owner, the copy
+ * stays until the VM closes. */
+struct vgpu_contig_owner {
+	u32 hc;     /* guest root client */
+	u32 ho;     /* channel group, or the allocated object itself */
+	u32 hp;     /* parent of `ho`: its FREE destroys `ho` too */
+	u64 tx_id;  /* ALLOC transaction that made the copy, 0 for a control */
+};
+
 struct vgpu_rs_mdev {
 	struct vfio_device vdev;
 	struct mdev_device *mdev;
@@ -600,6 +609,7 @@ struct vgpu_rs_mdev {
 	u32 rpc_alloc_guest_hc;                  /* protected by pin_lock: guest root of active ALLOC */
 	u64 rpc_alloc_host_inst_dma[2];          /* protected by pin_lock: 0FB coherent inst/ramfc buffers of active ALLOC */
 	u32 rpc_alloc_host_inst_cnt;
+	struct vgpu_contig_owner rpc_contig_owner; /* RPC thread only: owner of copies the current RPC makes */
 	u64 rpc_free_host_dmas[VGPU_MDEV_MAX_CHANS * 2]; /* protected by chan_lock: scratch for channel FREE reclaim */
 	struct vgpu_db_lat_hist prof_db_lat;
 	u64 prof_shadow_copied_bytes;
@@ -667,6 +677,8 @@ struct vgpu_contig_entry {
 	void *cpu;
 	dma_addr_t dma;
 	size_t size;
+	u64 gpa;                        /* guest buffer this is a copy of (owned entries) */
+	struct vgpu_contig_owner owner;
 };
 
 struct vgpu_pin_entry {
@@ -789,10 +801,14 @@ void mdev_alloc_mem_insert_locked(struct vgpu_rs_mdev *m, struct vgpu_alloc_mem_
 void mdev_alloc_mem_remove_locked(struct vgpu_rs_mdev *m, struct vgpu_alloc_mem_entry *ae);
 struct vgpu_alloc_mem_entry *mdev_alloc_mem_find_locked(struct vgpu_rs_mdev *m, u32 hc, u32 ho);
 int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
-				  const char *tag, bool record_alloc, u64 *out_dma);
+				  const char *tag, bool record_alloc,
+			   const struct vgpu_contig_owner *owner, u64 *out_dma);
 int mdev_alloc_host_inst(struct vgpu_rs_mdev *m, u64 gpa, u64 size, u64 *out_dma);
 void *mdev_find_contig_cpu_by_dma(struct vgpu_rs_mdev *m, u64 dma, size_t *out_sz);
 void mdev_free_contig_by_dma(struct vgpu_rs_mdev *m, u64 dma);
+bool mdev_contig_has_owned(struct vgpu_rs_mdev *m, u32 hc, u32 ho);
+void mdev_free_contig_owned(struct vgpu_rs_mdev *m, u32 hc, u32 ho);
+void mdev_free_contig_by_tx(struct vgpu_rs_mdev *m, u64 tx_id);
 void mdev_msix_flush_pending(struct vgpu_rs_mdev *m);
 bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session);
 bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m);

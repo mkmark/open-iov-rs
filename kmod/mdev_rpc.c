@@ -1210,9 +1210,25 @@ static int32_t mdev_rpc_pin_gpa_cb(void *vctx, uint64_t gpa, uint64_t *out_hdma)
 static int32_t mdev_rpc_pin_contig_cb(void *vctx, uint64_t gpa, uint64_t sz, uint64_t *out_hdma)
 {
 	struct vgpu_rs_mdev *m = vctx;
+	struct vgpu_contig_owner owner = m->rpc_contig_owner;
 	u64 hdma = 0;
+	u32 tk;
 
-	if (mdev_pin_contig_or_dma(m, gpa, sz, "rpc", true, &hdma))
+	/* A buffer passed with a channel belongs to its channel group: the method
+	 * buffer is the group's and outlives the channel. */
+	if (owner.hc != 0u) {
+		mutex_lock(&m->chan_lock);
+		for (tk = 0; tk < ARRAY_SIZE(m->tsgs); tk++) {
+			if (m->tsgs[tk].active && m->tsgs[tk].hc == owner.hc &&
+			    (m->tsgs[tk].ho == owner.ho || m->tsgs[tk].ho == owner.hp)) {
+				owner.ho = m->tsgs[tk].ho;
+				owner.hp = m->tsgs[tk].hp;
+				break;
+			}
+		}
+		mutex_unlock(&m->chan_lock);
+	}
+	if (mdev_pin_contig_or_dma(m, gpa, sz, "rpc", true, &owner, &hdma))
 		return -EIO;
 	*out_hdma = hdma;
 	return 0;
@@ -2572,7 +2588,8 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			if (had_unres && !matched_unres)
 				vgpu_fault_note_unrelated_free(true);
 		}
-		if (!list_empty(&m->shadow_confirmed_free) || freed_host_cnt > 0u) {
+		if (!list_empty(&m->shadow_confirmed_free) || freed_host_cnt > 0u ||
+		    mdev_contig_has_owned(m, hr, ho)) {
 			dma_wmb();
 			if (!m->teardown_quarantined &&
 			    !READ_ONCE(m->parent->pf_fatal_reset) &&
@@ -2582,6 +2599,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 					mdev_dispose_confirmed_shadows_locked(m, true, true);
 				for (k = 0; k < freed_host_cnt; k++)
 					mdev_free_contig_by_dma(m, m->rpc_free_host_dmas[k]);
+				mdev_free_contig_owned(m, hr, ho);
 			} else {
 				m->teardown_quarantined = true;
 			}
@@ -2674,7 +2692,8 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			if (had_unres && !matched_unres)
 				vgpu_fault_note_unrelated_free(false);
 		}
-		if (!list_empty(&m->shadow_confirmed_free) || freed_host_cnt > 0u) {
+		if (!list_empty(&m->shadow_confirmed_free) || freed_host_cnt > 0u ||
+		    mdev_contig_has_owned(m, hr, ho)) {
 			dma_wmb();
 			if (!m->teardown_quarantined &&
 			    !READ_ONCE(m->parent->pf_fatal_reset) &&
@@ -2684,6 +2703,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 					mdev_dispose_confirmed_shadows_locked(m, true, true);
 				for (k = 0; k < freed_host_cnt; k++)
 					mdev_free_contig_by_dma(m, m->rpc_free_host_dmas[k]);
+				mdev_free_contig_owned(m, hr, ho);
 			} else {
 				m->teardown_quarantined = true;
 			}
@@ -2997,6 +3017,18 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			return;
 		}
 	}
+	memset(&m->rpc_contig_owner, 0, sizeof(m->rpc_contig_owner));
+	if (fn == RPC_FN_GSP_RM_ALLOC && payload_len >= 12u) {
+		m->rpc_contig_owner.hc = get_unaligned_le32(payload + 0u);
+		m->rpc_contig_owner.hp = get_unaligned_le32(payload + 4u);
+		m->rpc_contig_owner.ho = get_unaligned_le32(payload + 8u);
+		m->rpc_contig_owner.tx_id = m->rpc_alloc_tx_id;
+	} else if (fn == RPC_FN_GSP_RM_CONTROL && payload_len >= 12u &&
+		   get_unaligned_le32(payload + 8u) == 0xa06c010au) {
+		/* NVA06C_CTRL_CMD_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS on a channel group */
+		m->rpc_contig_owner.hc = get_unaligned_le32(payload + 0u);
+		m->rpc_contig_owner.ho = get_unaligned_le32(payload + 4u);
+	}
 	(void)vgpu_mdev_handle_rpc_v2(&cfg, &ops, mdev_rpc_update_bar_pde_checked_cb,
 				      m->rpc_inst_snap, ARRAY_SIZE(m->rpc_inst_snap),
 				      fn, rpc_seq, payload, payload_len,
@@ -3076,6 +3108,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 
 		u64 rb_host_dmas[2] = { 0, 0 };
 		u32 rb_host_cnt = 0, rbi;
+		u64 rb_tx_id = 0ULL;
 
 		mutex_lock(&m->pin_lock);
 		/* Keep root-allocation uncertainty separate from child-object uncertainty
@@ -3100,6 +3133,8 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			for (rbi = 0; rbi < rb_host_cnt; rbi++)
 				rb_host_dmas[rbi] = m->rpc_alloc_host_inst_dma[rbi];
 		}
+		if (!m->rpc_alloc_submitted || m->rpc_alloc_definitely_rejected)
+			rb_tx_id = m->rpc_alloc_tx_id;
 		m->rpc_alloc_host_inst_cnt = 0u;
 		m->rpc_alloc_inflight = false;
 		m->rpc_alloc_submitted = false;
@@ -3107,6 +3142,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		mutex_unlock(&m->pin_lock);
 		for (rbi = 0; rbi < rb_host_cnt; rbi++)
 			mdev_free_contig_by_dma(m, rb_host_dmas[rbi]);
+		mdev_free_contig_by_tx(m, rb_tx_id);
 		wake_up_all(&m->alloc_wq);
 	}
 	if (fn == RPC_FN_UNLOAD_GUEST && mdev_is_v3(m)) {
