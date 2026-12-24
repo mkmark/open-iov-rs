@@ -175,6 +175,20 @@ struct vgpu_mdev_type_desc {
 	u32 max_instances;
 };
 
+/* Buckets for single pinned guest pages. Without IOMMU translation every page of
+ * guest memory that the GPU can reach is an entry: millions of them, and a doorbell
+ * looks up tens of thousands when the guest maps a large buffer. */
+#define VGPU_PIN_HT_SIZE (1u << 18)
+
+/* One bit per 4 KiB page of guest VRAM: exact for slices up to 32 GiB. With fewer
+ * bits a data page can share its bit with a page table, and every large copy to
+ * such a page costs a resync of all mirrored tables. */
+#define VGPU_PT_MAP_BITS (1u << 23)
+static inline unsigned long vgpu_pt_map_bit(u64 pa)
+{
+	return (unsigned long)((pa >> 12) & (VGPU_PT_MAP_BITS - 1u));
+}
+
 struct vgpu_rs_mdev {
 	struct vfio_device vdev;
 	struct mdev_device *mdev;
@@ -249,7 +263,7 @@ struct vgpu_rs_mdev {
 	u64 bar1_hw_off;     /* ReBAR: 512 MiB + slot*256 MiB; legacy: 64 MiB + slot*64 MiB */
 	u64 bar1_pd0_cache[VGPU_MDEV_BAR1_MAX_PD0_SLOTS * 2u];
 	u64 bar1_pt_hash[VGPU_MDEV_BAR1_MAX_PD0_SLOTS * 2u];
-	DECLARE_BITMAP(bar1_pt_bloom, 65536);
+	unsigned long *bar1_pt_bloom; /* VGPU_PT_MAP_BITS */
 	DECLARE_BITMAP(bar1_4k_bloom, 65536);
 	u64 bar1_2m_pa[VGPU_MDEV_BAR1_MAX_PD0_SLOTS];
 	u64 bar1_new_2m_pa[VGPU_MDEV_BAR1_MAX_PD0_SLOTS]; /* scratch under pt_lock (off stack) */
@@ -274,7 +288,7 @@ struct vgpu_rs_mdev {
 
 	/* Per-VM pinned guest sysmem pages (O(1) hash table + O(log N) range RB-trees) */
 	struct mutex pin_lock;
-	struct hlist_head pin_ht[1024];
+	struct hlist_head *pin_ht; /* VGPU_PIN_HT_SIZE buckets */
 	struct list_head pin_list;
 	struct rb_root pin_rb;
 	u32 pin_count;
@@ -284,7 +298,7 @@ struct vgpu_rs_mdev {
 	struct rb_root run_rb;
 	u32 run_count;
 	/* 2 MiB blocks that did not map as one IOVA run (base | 1), under pin_lock */
-	u64 run_fail[1024];
+	u64 run_fail[8192];
 	u32 var_run_count;
 	/* Dedicated read-only 4 KiB external VFIO pins for guest SYS PT metadata
 	 * (no GPU DMA mapping, refcounted per mirror PT node, Astra PR4 R5 #2/#3). */
@@ -545,7 +559,7 @@ struct vgpu_rs_mdev {
 	u64 vas_rec_seq;    /* pt_lock: per-walk dedup sequence for recording root->vas_nodes[] */
 	struct vgpu_pt_node *vas_rec_root;
 	bool vas_rec_ok;
-	DECLARE_BITMAP(pt_page_bloom, 65536);
+	unsigned long *pt_page_bloom; /* VGPU_PT_MAP_BITS */
 	u64 *shadow_pd0_cpu;                      /* pt_lock: shared 256-slot PD0 for all VM shadow channels */
 	dma_addr_t shadow_pd0_dma;
 	struct vgpu_contig_entry *shadow_pd0_qnode; /* pre-allocated quarantine wrapper for shadow_pd0_cpu */
@@ -564,7 +578,7 @@ struct vgpu_rs_mdev {
 	spinlock_t va_tlb_lock;
 	atomic_t va_tlb_gen;
 	atomic_t bar_tlb_gen;
-	DECLARE_BITMAP(bar_pt_bloom, 65536);
+	unsigned long *bar_pt_bloom; /* VGPU_PT_MAP_BITS */
 	struct {
 		u64 pd3e;
 		u64 va_pg;

@@ -189,7 +189,7 @@ struct vgpu_pt_node *mdev_pt_get_or_alloc(struct vgpu_rs_mdev *m,
 	if (guest_sys) {
 		m->has_sys_pt = true;
 	} else {
-		set_bit((unsigned long)((guest_pa >> 12) & 0xffffULL), m->pt_page_bloom);
+		set_bit(vgpu_pt_map_bit(guest_pa), m->pt_page_bloom);
 		if (m->bar1_has_mapped_vram &&
 		    mdev_pa_in_bar1_mapped_locked(m, guest_pa & ~0xfffULL))
 			smp_store_release(&m->bar1_has_pt_overlap, true);
@@ -2324,7 +2324,7 @@ int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			u32 root_idx = mdev_is_v3(m) ? (u32)((va >> 56) & 1ULL) : idx;
 			int rrc;
 			if (!pdb_sys) {
-				set_bit((unsigned long)((pdb_pa >> 12) & 0xffffULL), m->pt_page_bloom);
+				set_bit(vgpu_pt_map_bit(pdb_pa), m->pt_page_bloom);
 				smp_mb();
 			}
 			rrc = mdev_guest_mem_rw(m, pdb_pa, pdb_sys, g_pd3, root_bytes, false);
@@ -2457,7 +2457,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 			size_t chunk = min_t(size_t, len - done, PAGE_SIZE - pg_off);
 			u64 base2m = iova & ~0x1fffffULL;
 			u32 rbkt = (u32)(((base2m >> 21) ^ (base2m >> 29)) & 255ULL);
-			u32 bkt = (u32)((iova >> 12) & 1023u);
+			u32 bkt = (u32)((iova >> 12) & (VGPU_PIN_HT_SIZE - 1u));
 			struct vgpu_run_entry *re;
 			struct vgpu_pin_entry *pe;
 			struct page *hit_pg = NULL;
@@ -2604,7 +2604,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 					u64 pg = pa & ~0xfffULL;
 					u64 last_pg = (pa + (len ? len - 1ULL : 0ULL)) & ~0xfffULL;
 					while (pg <= last_pg) {
-						unsigned long bit = (unsigned long)((pg >> 12) & 0xffffULL);
+						unsigned long bit = vgpu_pt_map_bit(pg);
 						if (test_bit(bit, m->pt_page_bloom)) {
 							mdev_mark_pt_page_dirty(m, pg);
 							mdev_bar1_mark_dirty(m);
@@ -2701,7 +2701,7 @@ static int32_t mdev_gmmu_walk_read_cb(void *ctx, uint64_t pa, uint32_t is_sys,
 	int rc;
 
 	if (is_sys == 0u) {
-		set_bit((unsigned long)((pa >> 12) & 0xffffULL), wc->bloom);
+		set_bit(vgpu_pt_map_bit(pa), wc->bloom);
 		smp_mb();
 	}
 	rc = mdev_guest_mem_rw(wc->m, pa, is_sys != 0u, dst, len, false);
@@ -3393,8 +3393,8 @@ static int32_t mdev_bar1_write_vram_cb(void *ctx, uint64_t vram_pa,
 static void mdev_bar1_note_pt_bloom_cb(void *ctx, uint64_t pa)
 {
 	struct mdev_bar1_cb_ctx *c = (struct mdev_bar1_cb_ctx *)ctx;
-	set_bit((unsigned long)((pa >> 12) & 0xffffULL), c->m->pt_page_bloom);
-	set_bit((unsigned long)((pa >> 12) & 0xffffULL), c->m->bar1_pt_bloom);
+	set_bit(vgpu_pt_map_bit(pa), c->m->pt_page_bloom);
+	set_bit(vgpu_pt_map_bit(pa), c->m->bar1_pt_bloom);
 }
 
 static void mdev_bar1_note_4k_cb(void *ctx, uint64_t gpa)
@@ -3449,7 +3449,7 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 		if (tag3 < 2u)
 			return (was_synced && !mdev_revoke_bar1_hw_locked(m, bslot)) ? -EIO : 0;
 		if (tag3 == 2u)
-			set_bit((unsigned long)((pd3_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
+			set_bit(vgpu_pt_map_bit(pd3_pa), m->bar1_pt_bloom);
 		if (mdev_guest_mem_rw(m, pd3_pa, tag3 == 3u, &e3, 8, false)) {
 			if (was_synced)
 				(void)mdev_revoke_bar1_hw_locked(m, bslot);
@@ -3462,7 +3462,7 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	if (tag2 < 2u)
 		return (was_synced && !mdev_revoke_bar1_hw_locked(m, bslot)) ? -EIO : 0;
 	if (tag2 == 2u)
-		set_bit((unsigned long)((pd2_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
+		set_bit(vgpu_pt_map_bit(pd2_pa), m->bar1_pt_bloom);
 	if (mdev_guest_mem_rw(m, pd2_pa, tag2 == 3u, &e1, 8, false)) {
 		if (was_synced)
 			(void)mdev_revoke_bar1_hw_locked(m, bslot);
@@ -3473,7 +3473,7 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	if (tag1 < 2u)
 		return (was_synced && !mdev_revoke_bar1_hw_locked(m, bslot)) ? -EIO : 0;
 	if (tag1 == 2u)
-		set_bit((unsigned long)((pd1_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
+		set_bit(vgpu_pt_map_bit(pd1_pa), m->bar1_pt_bloom);
 	if (mdev_guest_mem_rw(m, pd1_pa, tag1 == 3u, &e0, 8, false)) {
 		if (was_synced)
 			(void)mdev_revoke_bar1_hw_locked(m, bslot);
@@ -3491,12 +3491,12 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	}
 
 	if (tag2 == 2u)
-		set_bit((unsigned long)((pd2_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
+		set_bit(vgpu_pt_map_bit(pd2_pa), m->bar1_pt_bloom);
 	if (tag1 == 2u)
-		set_bit((unsigned long)((pd1_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
+		set_bit(vgpu_pt_map_bit(pd1_pa), m->bar1_pt_bloom);
 	if (!pd0_sys) {
-		set_bit((unsigned long)((pd0_pa >> 12) & 0xffffULL), m->pt_page_bloom);
-		set_bit((unsigned long)((pd0_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
+		set_bit(vgpu_pt_map_bit(pd0_pa), m->pt_page_bloom);
+		set_bit(vgpu_pt_map_bit(pd0_pa), m->bar1_pt_bloom);
 	}
 
 	cb_ctx.m = m;

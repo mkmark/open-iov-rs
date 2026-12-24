@@ -288,6 +288,16 @@ static void mdev_quarantine_contig_entry(struct vgpu_contig_entry *ce)
 
 static void mdev_alloc_mem_clear_all_locked(struct vgpu_rs_mdev *m);
 
+static void mdev_clear_pt_maps(struct vgpu_rs_mdev *m)
+{
+	if (m->pt_page_bloom)
+		bitmap_zero(m->pt_page_bloom, VGPU_PT_MAP_BITS);
+	if (m->bar_pt_bloom)
+		bitmap_zero(m->bar_pt_bloom, VGPU_PT_MAP_BITS);
+	if (m->bar1_pt_bloom)
+		bitmap_zero(m->bar1_pt_bloom, VGPU_PT_MAP_BITS);
+}
+
 /* Expects m->chan_lock held (strict lock order: chan_lock -> pt_lock -> pin_lock,
  * Astra Round-2 #4). Drives ReleaseMachine from PreemptConfirmed through SysUnpinned,
  * checking every return code and never repeating already-completed transitions. */
@@ -430,9 +440,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	m->pt_node_count = 0;
 	m->has_sys_pt = false;
 	smp_store_release(&m->bar1_has_pt_overlap, false);
-	bitmap_zero(m->pt_page_bloom, 65536);
-	bitmap_zero(m->bar_pt_bloom, 65536);
-	bitmap_zero(m->bar1_pt_bloom, 65536);
+	mdev_clear_pt_maps(m);
 	{
 		unsigned long dflags;
 		spin_lock_irqsave(&m->dirty_pt_lock, dflags);
@@ -807,7 +815,7 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 	u64 pg_off = gpa & 0xfffULL;
 	u64 base2m = iova & ~0x1fffffULL;
 	u32 rbkt = (u32)(((base2m >> 21) ^ (base2m >> 29)) & 255ULL);
-	u32 bkt = (u32)((iova >> 12) & 1023u);
+	u32 bkt = (u32)((iova >> 12) & (VGPU_PIN_HT_SIZE - 1u));
 	struct vgpu_run_entry *re;
 	struct vgpu_pin_entry *pe;
 	struct page *pg = NULL;
@@ -875,7 +883,7 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 	 * unrelated channel buffers), when overlapping an existing run_rb span, or
 	 * when overlapping an active VFIO unmap invalidation window (Astra R8 #10). */
 	if (!mdev_is_zero_fb(m) &&
-	    m->run_fail[(base2m >> 21) & 1023u] != (base2m | 1ULL) &&
+	    m->run_fail[(base2m >> 21) & (ARRAY_SIZE(m->run_fail) - 1u)] != (base2m | 1ULL) &&
 	    !mdev_run_rb_overlaps_locked(m, base2m, base2m + (2ULL << 20)) &&
 	    !(m->unmap_inval_active &&
 	      mdev_interval_overlaps(base2m, base2m + (2ULL << 20),
@@ -934,7 +942,7 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 								}
 								/* Without IOMMU translation scattered pages never merge:
 								 * do not pin 512 pages again for each 4 KiB page. */
-								m->run_fail[(base2m >> 21) & 1023u] = base2m | 1ULL;
+								m->run_fail[(base2m >> 21) & (ARRAY_SIZE(m->run_fail) - 1u)] = base2m | 1ULL;
 								dma_unmap_sgtable(&d->pdev->dev, &re->sgt,
 										  DMA_BIDIRECTIONAL, 0);
 							}
@@ -1480,6 +1488,14 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	m->bar1_scratch = NULL;
 	kvfree(m->vas_scratch);
 	m->vas_scratch = NULL;
+	kvfree(m->pin_ht);
+	m->pin_ht = NULL;
+	kvfree(m->pt_page_bloom);
+	m->pt_page_bloom = NULL;
+	kvfree(m->bar_pt_bloom);
+	m->bar_pt_bloom = NULL;
+	kvfree(m->bar1_pt_bloom);
+	m->bar1_pt_bloom = NULL;
 	kvfree(m->ce_batch_state);
 	m->ce_batch_state = NULL;
 	kvfree(m->ce_orig_scratch);
@@ -2197,9 +2213,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	m->pt_node_count = 0;
 	m->has_sys_pt = false;
 	smp_store_release(&m->bar1_has_pt_overlap, false);
-	bitmap_zero(m->pt_page_bloom, 65536);
-	bitmap_zero(m->bar_pt_bloom, 65536);
-	bitmap_zero(m->bar1_pt_bloom, 65536);
+	mdev_clear_pt_maps(m);
 	{
 		unsigned long dflags;
 		spin_lock_irqsave(&m->dirty_pt_lock, dflags);
@@ -3629,9 +3643,6 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	INIT_LIST_HEAD(&m->alloc_mem_list);
 	m->alloc_mem_rb = RB_ROOT;
 	m->alloc_mem_count = 0u;
-	bitmap_zero(m->pt_page_bloom, 65536);
-	bitmap_zero(m->bar_pt_bloom, 65536);
-	bitmap_zero(m->bar1_pt_bloom, 65536);
 	bitmap_zero(m->inst_pdb_bloom, 4096);
 	m->chan_hi_water = 0;
 	m->bar1_has_pt_overlap = false;
@@ -3644,8 +3655,6 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->has_sys_pt = false;
 	{
 		u32 hi;
-		for (hi = 0; hi < ARRAY_SIZE(m->pin_ht); hi++)
-			INIT_HLIST_HEAD(&m->pin_ht[hi]);
 		for (hi = 0; hi < ARRAY_SIZE(m->run_ht); hi++)
 			INIT_HLIST_HEAD(&m->run_ht[hi]);
 		for (hi = 0; hi < ARRAY_SIZE(m->meta_pin_ht); hi++)
@@ -3675,6 +3684,10 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->bar1_scratch = kvzalloc(vgpu_bar1_scratch_size(), GFP_KERNEL);
 	m->vas_scratch = kvzalloc(vgpu_vas_scratch_size(), GFP_KERNEL);
 	m->ce_batch_state = kvzalloc(vgpu_ce_batch_size_v1(), GFP_KERNEL);
+	m->pin_ht = kvcalloc(VGPU_PIN_HT_SIZE, sizeof(*m->pin_ht), GFP_KERNEL);
+	m->pt_page_bloom = kvzalloc(VGPU_PT_MAP_BITS / 8u, GFP_KERNEL);
+	m->bar_pt_bloom = kvzalloc(VGPU_PT_MAP_BITS / 8u, GFP_KERNEL);
+	m->bar1_pt_bloom = kvzalloc(VGPU_PT_MAP_BITS / 8u, GFP_KERNEL);
 	m->rpc_req_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->rpc_tx_host_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->rpc_rsp_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
@@ -3682,6 +3695,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->bar1_slot = VGPU_MDEV_BAR1_MAX_SLOTS_CAP;
 	if (!m->bar0_model || !m->hmap || !m->tmap || !m->rel_fsm || !m->fence_q ||
 	    !m->bar1_scratch || !m->vas_scratch || !m->ce_batch_state ||
+	    !m->pin_ht || !m->pt_page_bloom || !m->bar_pt_bloom || !m->bar1_pt_bloom ||
 	    !m->rpc_req_buf || !m->rpc_tx_host_buf || !m->rpc_rsp_buf || !m->rpc_frame_buf) {
 		rc = -ENOMEM;
 		goto err_put;
