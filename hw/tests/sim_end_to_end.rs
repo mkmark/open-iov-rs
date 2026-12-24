@@ -589,6 +589,43 @@ fn ga102_570_144_abi_encoders_and_sig_selection() {
 }
 
 #[test]
+fn guest_bar0_unmask_resends_pending_interrupt() {
+    use vgpu_hw::guest_boot::{
+        GuestBar0Model, GuestTrapAction, REG_CPU_INTR_LEAF_BASE, REG_CPU_INTR_LEAF_EN_CLR_BASE,
+        REG_CPU_INTR_LEAF_EN_SET_BASE, REG_CPU_INTR_TOP_EN_CLR_BASE, REG_CPU_INTR_TOP_EN_SET_BASE,
+    };
+    const LEAF4: u32 = 4 * 4;
+    const GSP: u32 = 1 << 27;
+
+    let mut m = GuestBar0Model::new(4u64 << 30);
+    let _ = m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 0xffff_ffff);
+    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE + LEAF4, GSP);
+
+    // Masked at the leaf while the event arrives: the unmask sends it.
+    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_CLR_BASE + LEAF4, GSP);
+    let _ = m.raise_gsp_event_irq();
+    assert_eq!(
+        m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE + LEAF4, GSP),
+        GuestTrapAction::RaiseMsix0
+    );
+
+    // Masked at the top.
+    let _ = m.mmio_write32(REG_CPU_INTR_TOP_EN_CLR_BASE, 0xffff_ffff);
+    assert_eq!(
+        m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 0xffff_ffff),
+        GuestTrapAction::RaiseMsix0
+    );
+
+    // Nothing is sent once the driver has cleared the vector.
+    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_BASE + LEAF4, GSP);
+    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_CLR_BASE + LEAF4, GSP);
+    assert_eq!(
+        m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE + LEAF4, GSP),
+        GuestTrapAction::None
+    );
+}
+
+#[test]
 fn guest_bar0_raise_nonstall_mask_routes_gr0_and_ce_vectors() {
     use vgpu_hw::guest_boot::{
         GuestBar0Model, GuestTrapAction, REG_CPU_INTR_LEAF_BASE, REG_CPU_INTR_LEAF_EN_CLR_BASE,

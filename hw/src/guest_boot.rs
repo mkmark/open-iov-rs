@@ -1086,11 +1086,13 @@ impl GuestBar0Model {
             }
             if idx <= 1 {
                 self.recompute_intr_top_for_leaf(idx);
-                let pending_enabled = (self.intr_leaf[0] & self.intr_leaf_en[0]) != 0
-                    || (self.intr_leaf[1] & self.intr_leaf_en[1]) != 0;
-                if pending_enabled && (self.intr_top_en[0] & 1) != 0 {
-                    return Some(GuestTrapAction::RaiseMsix0);
-                }
+            }
+            // Interrupts are level triggered up to here: enabling a leaf that is
+            // still pending sends a new message. A driver masks the leaves while it
+            // holds its lock and relies on this for whatever arrives meanwhile.
+            let subtree = idx.wrapping_shr(1);
+            if self.subtree_pending_enabled(subtree) && self.subtree_top_enabled(subtree) {
+                return Some(GuestTrapAction::RaiseMsix0);
             }
             return Some(GuestTrapAction::None);
         }
@@ -1110,11 +1112,25 @@ impl GuestBar0Model {
             return Some(GuestTrapAction::None);
         }
         if let Some(idx) = reg_index(off, REG_CPU_INTR_TOP_EN_SET_BASE, NUM_INTR_TOPS) {
+            let mut newly_enabled = 0u32;
             if let Some(slot) = self.intr_top_en.get_mut(idx) {
+                newly_enabled = val & !*slot;
                 *slot |= val;
             }
-            if idx == 0 && (val & 1) != 0 && (self.intr_top[0] & 1) != 0 {
-                return Some(GuestTrapAction::RaiseMsix0);
+            if idx == 0 {
+                if (val & 1) != 0 && (self.intr_top[0] & 1) != 0 {
+                    return Some(GuestTrapAction::RaiseMsix0);
+                }
+                let mut subtree = 1usize;
+                while subtree < NUM_INTR_LEAVES / 2 {
+                    let bit = u32::try_from(subtree).unwrap_or(0);
+                    if (newly_enabled.wrapping_shr(bit) & 1) != 0
+                        && self.subtree_pending_enabled(subtree)
+                    {
+                        return Some(GuestTrapAction::RaiseMsix0);
+                    }
+                    subtree = subtree.saturating_add(1);
+                }
             }
             return Some(GuestTrapAction::None);
         }
@@ -1125,6 +1141,22 @@ impl GuestBar0Model {
             return Some(GuestTrapAction::None);
         }
         None
+    }
+
+    /// Whether subtree `subtree` (`LEAF[2n..2n+1]`) has a pending, enabled vector.
+    fn subtree_pending_enabled(&self, subtree: usize) -> bool {
+        let lo = subtree.saturating_mul(2);
+        [lo, lo.saturating_add(1)].iter().any(|&i| {
+            let leaf = self.intr_leaf.get(i).copied().unwrap_or(0);
+            let en = self.intr_leaf_en.get(i).copied().unwrap_or(0);
+            (leaf & en) != 0
+        })
+    }
+
+    /// Whether `TOP_EN` lets subtree `subtree` (below 32) send a message.
+    fn subtree_top_enabled(&self, subtree: usize) -> bool {
+        let bit = u32::try_from(subtree).unwrap_or(0);
+        (self.intr_top_en[0].wrapping_shr(bit) & 1) != 0
     }
 
     fn set_cpu_intr_vector(&mut self, vector: u32) {
