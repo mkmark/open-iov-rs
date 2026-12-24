@@ -2268,6 +2268,11 @@ int mdev_sync_vas_for_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 	return ret;
 }
 
+/* A walk starts again when a page table changes under it. Paging on other vCPUs can
+ * change tables for longer than a few walks, and the caller would then refuse a
+ * valid submission. */
+#define VGPU_WALK_ATTEMPTS 2000u
+
 /* Walk a channel's own GMMU v2 VAS (from NV_RAMIN_PAGE_DIR_BASE at inst+0x200).
  * Snapshots guest_pdb + pdb_epoch under pdb_lock, publishes pd3_cache ONLY under
  * pdb_lock when (pdb_epoch, va_tlb_gen) still match, and validates ONE common
@@ -2283,7 +2288,7 @@ int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 	if (va >= va_limit)
 		return -EINVAL;
 
-	for (attempt = 0; attempt < 4u; attempt++) {
+	for (attempt = 0; attempt < VGPU_WALK_ATTEMPTS; attempt++) {
 		u32 pdb[2] = { 0, 0 };
 		u64 inst_base, pdb_pa, pd3e = 0;
 		bool inst_is_sys, guest_pdb_valid, pdb_sys, pdb_unset;
@@ -2293,6 +2298,9 @@ int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 		bool gen_changed = false;
 		int wrc;
 
+		/* Another vCPU is writing page tables: let it finish a burst. */
+		if (attempt >= 4u)
+			udelay(2);
 		/* Sample one common generation BEFORE reading PDB/PD3/lower levels (Astra R7/R8 #3). */
 		gen = (u32)atomic_read(&m->va_tlb_gen);
 		idx = mdev_is_v3(m) ? (u32)((va >> 56) & 1ULL) : (u32)((va >> 47) & 3ULL);

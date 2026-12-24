@@ -14,6 +14,7 @@ use vgpu_core::ce_precopy::precopy_monotonic_valid;
 use vgpu_core::ce_shadow::{CeShadowRing, ReserveStatus};
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_ce::{
+    ce_pb_order,
     CE_BATCH_MAX_DIRTY_PAGES, CE_BATCH_MAX_MISS_VAS, CE_COMPLETION_PB_DW, CE_MAX_CHAN_INSTS,
     CE_RESTORE_PB_DW, CeBatchState, CeChanRegs, CeFailReason, CeScanOps, CeWalkResult,
     ce_build_completion_pb_slot, ce_build_sem_restore_pb, ce_scan_pb_v1,
@@ -450,6 +451,39 @@ pub unsafe extern "C" fn vgpu_ce_batch_try_skip_dw_v1(storage: *mut c_void, dw: 
     } else {
         0
     }
+}
+
+/// The pushbuffer writes to a physical address (`vgpu_ce_pb_order_v1`).
+pub const VGPU_CE_PB_WRITES: u32 = 1;
+/// The pushbuffer releases a semaphore or raises an interrupt (`vgpu_ce_pb_order_v1`).
+pub const VGPU_CE_PB_SIGNALS: u32 = 2;
+/// The pushbuffer invalidates a TLB (`vgpu_ce_pb_order_v1`).
+pub const VGPU_CE_PB_INVALIDATES: u32 = 4;
+/// The pushbuffer transfers data from or to a virtual address (`vgpu_ce_pb_order_v1`).
+pub const VGPU_CE_PB_USES_VA: u32 = 8;
+
+/// Classify `pb[0..dw]` as a mask of `VGPU_CE_PB_*`; 0 on bad arguments.
+///
+/// # Safety
+/// `pb` must point to `dw` readable `u32`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_pb_order_v1(pb: *const u32, dw: u32) -> u32 {
+    let Ok(len) = usize::try_from(dw) else {
+        return 0;
+    };
+    if pb.is_null() || !pb.is_aligned() || len == 0 || len > 65536 {
+        return 0;
+    }
+    // SAFETY: non-null, aligned and bounded above; the caller owns `dw` words.
+    let r = ce_pb_order(unsafe { core::slice::from_raw_parts(pb, len) });
+    [
+        (r.writes, VGPU_CE_PB_WRITES),
+        (r.signals, VGPU_CE_PB_SIGNALS),
+        (r.invalidates, VGPU_CE_PB_INVALIDATES),
+        (r.uses_va, VGPU_CE_PB_USES_VA),
+    ]
+    .iter()
+    .fold(0, |m, &(on, bit)| if on { m | bit } else { m })
 }
 
 /// Scan and validate one pushbuffer `pb[0..dw]` in place.

@@ -475,7 +475,7 @@ struct vgpu_rs_mdev {
 		bool ce_dirty_bar;
 		bool ce_dirty_full;
 		u32 ce_dirty_cnt;
-		u64 ce_dirty_pages[32];
+		u64 ce_dirty_pages[VGPU_CE_MAX_DIRTY_PAGES];
 		bool guest_pdb_valid;
 		bool mirror_installed;
 		bool pdb_unset;
@@ -571,7 +571,7 @@ struct vgpu_rs_mdev {
 	u64 drain_pt_pages[512]; /* scratch buffer under pt_lock (keeps kernel stack tiny) */
 	u32 dirty_pt_cnt;
 	bool pt_full_resync;
-	u64 ce_batch_dirty_pages[32]; /* scratch under chan_lock (keeps kernel stack <1024B) */
+	u64 ce_batch_dirty_pages[VGPU_CE_MAX_DIRTY_PAGES]; /* scratch under chan_lock (keeps kernel stack <1024B) */
 	u64 ce_batch_miss_vas[16];
 
 	/* Unified direct-mapped software VA->PA TLB for BAR1, BAR3, and CE GPFIFO/PB walks */

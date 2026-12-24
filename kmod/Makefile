@@ -84,7 +84,7 @@ SYMS := \
 	vgpu_ce_batch_size_v1 vgpu_ce_batch_init_v1 \
 	vgpu_ce_batch_set_profile_v1 \
 	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
-	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 \
+	vgpu_ce_pb_order_v1 vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 \
 	vgpu_ce_shadow_size_v1 vgpu_ce_shadow_init_v1 \
 	vgpu_ce_shadow_reserve_v1 vgpu_ce_shadow_seal_v1 \
 	vgpu_ce_shadow_abort_unpublished_v1 vgpu_ce_shadow_publish_v1 \
@@ -149,7 +149,7 @@ TCB_SYMS := \
 	vgpu_ce_batch_size_v1 vgpu_ce_batch_init_v1 \
 	vgpu_ce_batch_set_profile_v1 \
 	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
-	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 \
+	vgpu_ce_pb_order_v1 vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 \
 	vgpu_ce_shadow_size_v1 vgpu_ce_shadow_init_v1 \
 	vgpu_ce_shadow_reserve_v1 vgpu_ce_shadow_seal_v1 \
 	vgpu_ce_shadow_abort_unpublished_v1 vgpu_ce_shadow_publish_v1 \

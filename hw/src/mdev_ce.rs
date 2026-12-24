@@ -1457,6 +1457,94 @@ fn ce_handle_one_method<O: CeScanOps>(
     true
 }
 
+/// What a pushbuffer does that matters for the order of a batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CePbOrder {
+    /// A `LAUNCH_DMA` that writes to a physical address, as page-table updates do.
+    pub writes: bool,
+    /// Something that tells the outside that earlier work is complete: a
+    /// semaphore release or reduction, or a non-stall interrupt.
+    pub signals: bool,
+    /// A TLB invalidate: later virtual accesses expect the new page tables.
+    pub invalidates: bool,
+    /// A `LAUNCH_DMA` that reads or writes data at a virtual address.
+    pub uses_va: bool,
+}
+
+/// Classify one pushbuffer without changing any state.
+///
+/// The host mirrors guest page tables. If a batch writes page tables and then
+/// releases a semaphore, other channels that wait for it run before the host has
+/// updated the mirror. The same goes for a later transfer in the batch that uses
+/// the new mapping (Windows maps a page, fills it by virtual address and unmaps it
+/// in one batch). The caller uses this to hold back both until then.
+/// Malformed input ends the walk early: `ce_scan_pb_v1` rejects it anyway.
+#[must_use]
+pub fn ce_pb_order(pb: &[u32]) -> CePbOrder {
+    let mut r = CePbOrder::default();
+    let mut words = pb.iter().copied();
+    // SET_REMAP_COMPONENTS of this pushbuffer; None: unknown, assume it reads SRC.
+    let mut remap: Option<u32> = None;
+
+    while let Some(hdr) = words.next() {
+        match decode_pb_header_shadow(hdr) {
+            PbHeader::Nop => {}
+            PbHeader::Immd { meth, val, .. } => ce_pb_order_method(&mut r, &mut remap, meth, val),
+            PbHeader::Run {
+                op, meth, count, ..
+            } => {
+                let mut mcur = meth;
+                for k in 0..count {
+                    let Some(val) = words.next() else {
+                        return r;
+                    };
+                    ce_pb_order_method(&mut r, &mut remap, mcur, val);
+                    if op == 1 || (op == 5 && k == 0) {
+                        mcur = mcur.wrapping_add(4) & 0x3ffc;
+                    }
+                }
+            }
+            PbHeader::EndSegment | PbHeader::SubdevMask | PbHeader::Invalid => return r,
+        }
+    }
+    r
+}
+
+fn ce_pb_order_method(r: &mut CePbOrder, remap: &mut Option<u32>, meth: u32, val: u32) {
+    match meth {
+        // SEMAPHORED: RELEASE (2), REDUCTION (0x10).
+        0x001c => r.signals |= (val & 0x12u32) != 0,
+        // NON_STALL_INTERRUPT
+        0x0020 => r.signals = true,
+        // SEM_EXECUTE: RELEASE (1), REDUCTION (6).
+        0x006c => r.signals |= matches!(val & 7u32, 1 | 6),
+        // MEM_OP_D: MMU_TLB_INVALIDATE (9), MMU_TLB_INVALIDATE_TARGETED (0xa).
+        0x0034 => r.invalidates |= matches!(val >> 27, 9 | 0xa),
+        // SET_REMAP_COMPONENTS
+        0x0708 => *remap = Some(val),
+        // LAUNCH_DMA: DATA_TRANSFER_TYPE [1:0], SEMAPHORE_TYPE [4:3], INTERRUPT_TYPE [6:5],
+        // REMAP_ENABLE [10], SRC_TYPE [12] and DST_TYPE [13] (0: virtual).
+        0x0300 => {
+            let transfers = (val & 3u32) != 0;
+            // A fill takes every written component from CONST_A/B (4, 5) or none (6).
+            let fill = (val & (1u32 << 10)) != 0
+                && remap.is_some_and(|c| {
+                    let n = (c >> 24) & 3u32;
+                    [0u32, 4, 8, 12]
+                        .iter()
+                        .zip(0..=n)
+                        .all(|(sh, _)| (c >> sh) & 7u32 >= 4)
+                });
+            let src_va = (val & (1u32 << 12)) == 0 && !fill;
+            let dst_va = (val & (1u32 << 13)) == 0;
+            r.uses_va |= transfers && (src_va || dst_va);
+            r.writes |= transfers && !dst_va;
+            r.signals |= (val & 0x78u32) != 0;
+        }
+        _ => {}
+    }
+}
+
 /// Scan and validate one pushbuffer `pb` in place, rewriting physical SRC/DST
 /// addresses and `MEM_OP_C` `PDB_ALL` when allowed.
 pub fn ce_scan_pb_v1<O: CeScanOps>(
@@ -1565,10 +1653,12 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                     return CePbScanResult { ok: false, dirty };
                 };
                 if end_i > dw {
-                    if !st.is_shadowed
-                        && (st.regs.subch_mask & (1u8 << (subch & 7u8))) == 0
-                        && meth >= 0x0080
-                    {
+                    // A run may continue in the next segment. Its data does not matter
+                    // for another engine's subchannel, nor for the host NOP (0x0008),
+                    // with which the Windows driver skips a word.
+                    let other_engine = (st.regs.subch_mask & (1u8 << (subch & 7u8))) == 0
+                        && meth >= 0x0080;
+                    if !st.is_shadowed && (other_engine || (meth == 0x0008 && cnt == 1)) {
                         st.regs.carry_non_ce_skip = u32::try_from(end_i.saturating_sub(dw)).unwrap_or(u32::MAX);
                         break;
                     }
@@ -1723,6 +1813,78 @@ mod tests {
             src_layer: 0,
             src_origin: 0,
         }
+    }
+
+    #[test]
+    fn pb_order_tells_writes_from_signals() {
+        let order = |pb: &[u32]| {
+            let r = ce_pb_order(pb);
+            (r.writes, r.signals)
+        };
+
+        // Page-table fill: SET_*_PHYS_MODE, then LAUNCH_DMA with a transfer only.
+        let fill = [inc_hdr(4, 0x0260, 2), 0, 0, inc_hdr(4, 0x0300, 1), 0x2586];
+        assert_eq!(order(&fill), (true, false));
+        // A copy to a virtual address cannot reach a page table.
+        assert_eq!(order(&[inc_hdr(4, 0x0300, 1), 0x182]), (false, false));
+        // CE semaphore release with a non-stall interrupt and no transfer.
+        let release = [inc_hdr(4, 0x0240, 3), 0, 0x2000_2180, 2, inc_hdr(4, 0x0300, 1), 0x4c];
+        assert_eq!(order(&release), (false, true));
+        // Host semaphores: SEMAPHOREA..D release, then acquire.
+        assert_eq!(order(&[inc_hdr(0, 0x0010, 4), 0, 0x2000_2780, 2, 0x0100_0002]), (false, true));
+        assert_eq!(order(&[inc_hdr(0, 0x0010, 4), 0, 0x2000_27a0, 3, 0x1001]), (false, false));
+        assert_eq!(order(&[inc_hdr(0, 0x005c, 5), 0, 0, 1, 0, 1]), (false, true));
+        assert_eq!(order(&[inc_hdr(0, 0x005c, 5), 0, 0, 1, 0, 3]), (false, false));
+        assert_eq!(order(&[inc_hdr(0, 0x0020, 1), 0]), (false, true));
+        // TLB invalidate and padding do neither; a truncated run ends the walk.
+        assert_eq!(order(&[0, inc_hdr(4, 0x0028, 4), 0, 0, 0, 0x4800_0000, 0]), (false, false));
+        assert_eq!(order(&[inc_hdr(4, 0x0300, 1)]), (false, false));
+        assert_eq!(order(&[]), (false, false));
+    }
+
+    #[test]
+    fn host_nop_may_continue_in_next_segment() {
+        let sl = VramSlice { base: 0x1_0000_0000, size: 0x1000_0000 };
+        let mut st = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        let mut ops = MockOps::default();
+
+        // NOP header at the end of a segment, its data word first in the next one.
+        assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut [0, 0x2001_0002]).ok);
+        assert_eq!(st.regs.carry_non_ce_skip, 1);
+        assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut [0xffff_ffff, 0]).ok);
+        assert_eq!(st.regs.carry_non_ce_skip, 0);
+        // A host semaphore run must not hide its data that way.
+        assert!(!ce_scan_pb_v1(&mut st, &mut ops, &mut [inc_hdr(0, 0x0010, 4), 0]).ok);
+    }
+
+    #[test]
+    fn pb_order_finds_virtual_access_after_invalidate() {
+        let order = |pb: &[u32]| {
+            let r = ce_pb_order(pb);
+            (r.invalidates, r.uses_va)
+        };
+        let inval = |op: u32| [inc_hdr(4, 0x0028, 4), 0x6053_9001, 0, 0xffd1_42a0, op << 27];
+
+        assert_eq!(order(&inval(0x09)), (true, false));
+        assert_eq!(order(&inval(0x0a)), (true, false));
+        // MEMBAR and L2 flush are not invalidates.
+        assert_eq!(order(&inval(0x05)), (false, false));
+        assert_eq!(order(&inval(0x10)), (false, false));
+        // Page-table fill to a physical address: the source is a constant.
+        let fill = |launch: u32| {
+            [inc_hdr(4, 0x0700, 3), 0, 0, 0x0113_0054, inc_hdr(4, 0x0300, 1), launch]
+        };
+        assert_eq!(order(&fill(0x2586)), (false, false));
+        // The same fill to a virtual address.
+        assert_eq!(order(&fill(0x0400_0586)), (false, true));
+        // Page-table copy from a buffer at a virtual address.
+        assert_eq!(order(&[inc_hdr(4, 0x0300, 1), 0x2186]), (false, true));
+        // Physical to physical.
+        assert_eq!(order(&[inc_hdr(4, 0x0300, 1), 0x3186]), (false, false));
+        // Remap without known components may read the source.
+        assert_eq!(order(&[inc_hdr(4, 0x0300, 1), 0x2586]), (false, true));
+        // A semaphore release alone moves no data.
+        assert_eq!(order(&[inc_hdr(4, 0x0300, 1), 0x4c]), (false, false));
     }
 
     #[test]

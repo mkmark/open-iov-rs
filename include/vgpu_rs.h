@@ -1115,6 +1115,11 @@ int32_t  vgpu_ce_batch_init_v1(struct vgpu_ce_batch_state *storage, const struct
 int32_t  vgpu_ce_batch_set_profile_v1(struct vgpu_ce_batch_state *storage, uint32_t profile_id);
 uint32_t vgpu_ce_batch_carry_skip_v1(const struct vgpu_ce_batch_state *storage);
 uint32_t vgpu_ce_batch_try_skip_dw_v1(struct vgpu_ce_batch_state *storage, uint32_t dw);
+#define VGPU_CE_PB_WRITES  1u /* writes to a physical address */
+#define VGPU_CE_PB_SIGNALS 2u /* releases a semaphore or raises an interrupt */
+#define VGPU_CE_PB_INVALIDATES 4u /* invalidates a TLB */
+#define VGPU_CE_PB_USES_VA 8u /* transfers data from or to a virtual address */
+uint32_t vgpu_ce_pb_order_v1(const uint32_t *pb, uint32_t dw);
 int32_t  vgpu_ce_scan_pb_v1(struct vgpu_ce_batch_state *storage, const struct vgpu_ce_scan_ops *ops, uint32_t *pb, uint32_t dw, uint32_t *out_dirty);
 int32_t  vgpu_ce_batch_finish_v1(const struct vgpu_ce_batch_state *storage, struct vgpu_ce_batch_summary *out_summary, uint64_t *out_dirty_pages, uint32_t dirty_cap, uint64_t *out_miss_vas, uint32_t miss_cap);
 

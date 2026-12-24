@@ -925,7 +925,7 @@ static int32_t mdev_ce_walk_va_cb(void *vctx, uint64_t va, uint64_t *out_pa, uin
 static uint32_t mdev_ce_test_bloom_cb(void *vctx, uint64_t gpa)
 {
 	struct vgpu_ce_scan_cb_ctx *c = vctx;
-	unsigned long bit = (unsigned long)((gpa >> 12) & 0xffffULL);
+	unsigned long bit = vgpu_pt_map_bit(gpa);
 	u32 flags = 0u;
 
 	if (test_bit(bit, c->m->pt_page_bloom))
@@ -1308,6 +1308,22 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		return false;
 	}
 
+	if (gp_put != ch->last_gp_put) {
+		u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+		u32 gp_get = 0;
+
+		/* Windows takes back entries that the GPU has not fetched by lowering
+		 * GP_PUT. Nothing is new then; a scan would run once around the ring. */
+		if (!mdev_guest_mem_rw(m, uaddr + 0x88u, ch->userd_is_sys, &gp_get, 4, false) &&
+		    gp_get < entries &&
+		    (gp_put + entries - gp_get) % entries <
+		    (ch->last_gp_put + entries - gp_get) % entries &&
+		    (gp_put + entries - ch->last_gp_put) % entries > entries / 2u) {
+			ch->last_gp_put = gp_put;
+			return true;
+		}
+	}
+
 	mdev_ce_load_init_regs(ch, &init_regs, true);
 
 	inst_cnt = mdev_snapshot_inst_bases(m, m->ce_inst_snap, ARRAY_SIZE(m->ce_inst_snap));
@@ -1677,7 +1693,6 @@ static u32 mdev_reap_shadow_chan_locked(struct vgpu_rs_mdev *m,
 					struct vgpu_guest_chan *ch)
 {
 	struct vgpu_ce_shadow_retire ret;
-	u64 uaddr;
 
 	lockdep_assert_held(&m->chan_lock);
 	if (!ch || !ch->active || !ch->shadow)
@@ -1687,10 +1702,7 @@ static u32 mdev_reap_shadow_chan_locked(struct vgpu_rs_mdev *m,
 		return 0u;
 	if (ret.retired_count > 0u) {
 		vgpu_fault_note_toctou_completed(m->vm_id, vgpu_ce_shadow_read_completed_seq(ch->shadow));
-		uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
-		if (uaddr)
-			(void)mdev_guest_mem_rw(m, uaddr + 0x88u, ch->userd_is_sys,
-						&ret.new_guest_gp_get, 4, true);
+		/* mdev_shadow_claim_gpes_locked() has already advanced the guest's GP_GET. */
 	}
 	mdev_maybe_clear_idle_shadow_phys_sys_locked(m, ch);
 	return ret.retired_count;
@@ -1820,6 +1832,61 @@ static void mdev_shadow_apply_regs_locked(struct vgpu_rs_mdev *m,
 	}
 }
 
+static void mdev_shadow_write_gp_get(struct vgpu_rs_mdev *m,
+				     struct vgpu_guest_chan *ch, u32 gp_get)
+{
+	u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+
+	(void)mdev_guest_mem_rw(m, uaddr + 0x88u, ch->userd_is_sys, &gp_get, 4, true);
+}
+
+/* Tell the guest that its entries up to `guest_gp_put` are fetched, and check that
+ * they still are what was copied.
+ *
+ * Windows takes back entries that the GPU cannot have fetched yet: it lowers GP_PUT
+ * or overwrites them with NOPs. It decides by GP_GET. The copy in the shadow ring
+ * counts as fetched, so GP_GET has to move before the copy can run. The guest writes
+ * its ring and then reads GP_GET; this side writes GP_GET and then reads the ring, so
+ * at least one of the two sees the other. Returns false if the guest was first. */
+static bool mdev_shadow_claim_gpes_locked(struct vgpu_rs_mdev *m,
+					  struct vgpu_guest_chan *ch,
+					  u32 guest_gp_put)
+{
+	struct vgpu_ce_shadow_chan *sc = ch->shadow;
+	u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+	u32 entries = sc->guest_gpe_cap;
+	u32 cur = ch->last_gp_put, put = 0u, j = 0u;
+	bool same = true;
+
+	lockdep_assert_held(&m->chan_lock);
+	if (!uaddr ||
+	    mdev_guest_mem_rw(m, uaddr + 0x88u, ch->userd_is_sys, &guest_gp_put, 4, true))
+		return false;
+	mb();
+	if (mdev_guest_mem_rw(m, uaddr + 0x8cu, ch->userd_is_sys, &put, 4, false) ||
+	    put >= entries ||
+	    (put + entries - cur) % entries < (guest_gp_put + entries - cur) % entries)
+		same = false;
+	while (same && cur != guest_gp_put) {
+		u32 avail = (guest_gp_put > cur) ? (guest_gp_put - cur) : (entries - cur);
+		u32 n = min_t(u32, avail, 64u);
+
+		if (mdev_ce_rw_va(m, ch, ch->gp_offset + (u64)cur * 8ULL,
+				  sc->snap_gpe_raw, (size_t)n * 8u, false))
+			same = false;
+		for (; same && j < sc->snap_cnt && sc->snap_gpes[j].ring_idx >= cur &&
+		       sc->snap_gpes[j].ring_idx < cur + n; j++) {
+			const u32 *e = &sc->snap_gpe_raw[(sc->snap_gpes[j].ring_idx - cur) * 2u];
+
+			same = e[0] == sc->snap_gpes[j].gpe0 && e[1] == sc->snap_gpes[j].gpe1;
+		}
+		cur = (cur + n) % entries;
+	}
+	if (!same)
+		mdev_shadow_write_gp_get(m, ch, ch->last_gp_put);
+	return same;
+}
+
 /* Single irrevocable publication point for shadowed physical-CE channels
  * (shared by BOTH immediate and deferred pre-sync paths). Caller holds chan_lock. */
 static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
@@ -1850,11 +1917,15 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 	    ch->submit.mirror_epoch < tk->required_mirror_epoch)
 		return false;
 
-	if (vgpu_chan_submit_commit_doorbell(&ch->submit, tk) != 1u)
+	if (!mdev_shadow_claim_gpes_locked(m, ch, guest_gp_put))
 		return false;
-	if (vgpu_ce_shadow_publish_v1(sc->ring, m->generation, ch->submit.incarnation,
-				      tk->seq, &hw_put) != VGPU_OK)
+
+	if (vgpu_chan_submit_commit_doorbell(&ch->submit, tk) != 1u ||
+	    vgpu_ce_shadow_publish_v1(sc->ring, m->generation, ch->submit.incarnation,
+				      tk->seq, &hw_put) != VGPU_OK) {
+		mdev_shadow_write_gp_get(m, ch, ch->last_gp_put);
 		return false;
+	}
 
 	/* Irrevocable publication: commit channel state, order PB/GPE -> hw_userd -> doorbell. */
 	if (use_staged_dirty)
@@ -1869,6 +1940,8 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 	/* Next shadow batch MUST emit the 5-dword prefix restoring sticky guest
 	 * host_sem_* registers before its first guest method (Astra PR4 R5 #1). */
 	ch->shadow_sem_restore_pending = true;
+	if (sc->snap_gated)
+		sc->gate_seq = tk->seq;
 	sc->staged_valid = false;
 	if (sum->batch_touched_pt || sum->batch_did_phys) {
 		ch->ce_dirty_put = guest_gp_put;
@@ -1983,6 +2056,35 @@ bool mdev_is_shadow_token(struct vgpu_rs_mdev *m, u32 host_tok)
 	return is_sh;
 }
 
+/* After a driver reset Windows clears USERD and starts the ring at slot 0 again,
+ * without freeing the channel. GP_PUT alone looks like a wrap then, and up to half a
+ * ring of old entries would run. Only this side writes GP_GET, always as last_gp_put,
+ * so a GP_GET of 0 means a restart. */
+static bool mdev_shadow_ring_restarted(struct vgpu_rs_mdev *m,
+				       struct vgpu_guest_chan *ch, u32 gp_put)
+{
+	u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+	u32 get, i;
+
+	for (i = 0; i < 2u; i++) {
+		if (mdev_guest_mem_rw(m, uaddr + 0x88u, ch->userd_is_sys, &get, 4, false))
+			return false;
+		if (get == 0u)
+			return true;
+		if (gp_put != 0u)
+			return false;
+		udelay(20); /* The guest may be between the two words. */
+	}
+	return false;
+}
+
+/* True while the last SYNC=WAIT entry still holds back the guest's GPFIFO. */
+static bool mdev_shadow_gated(const struct vgpu_ce_shadow_chan *sc)
+{
+	return sc->gate_seq != 0ULL &&
+	       vgpu_ce_shadow_read_completed_seq(sc) < sc->gate_seq;
+}
+
 void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 					   bool pinned_target, u32 target_ci,
 					   u64 target_incarnation, u64 target_gen)
@@ -1994,6 +2096,9 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 	u32 retry;
 	u32 ring_pressure_waits = 0;
 	u32 rescan_rounds = 0;
+	u32 hold_rounds = 0;
+	u32 gate_rounds = 0;
+	u32 read_rounds = 0;
 
 	for (retry = 0; retry < 4000u && !fatal_signal_pending(current); retry++) {
 		struct vgpu_guest_chan *ch = NULL;
@@ -2011,7 +2116,11 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		bool wait_trusted = false;
 		bool wait_unapplied_pt = false;
 		bool need_restore = false;
+		bool split = false, writes = false, needs_tables = false;
+		bool invalidated = false;
+		bool gated = false, full = false;
 		bool ok_all = true;
+		int rd_rc = 0;
 		struct vgpu_ce_chan_regs init_regs;
 		struct vgpu_ce_shadow_reservation res;
 		struct vgpu_ce_scan_cb_ctx cb_ctx;
@@ -2092,6 +2201,21 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			continue;
 		}
 
+		if (mdev_shadow_gated(sc)) {
+			/* The guest may still change every entry after the gate. */
+			ch->rescan_requested = true;
+			if (gate_rounds >= 20u) {
+				if (!READ_ONCE(m->rescan_work_stop))
+					schedule_work(&m->shadow_rescan_work);
+				mutex_unlock(&m->chan_lock);
+				return;
+			}
+			gate_rounds++;
+			mutex_unlock(&m->chan_lock);
+			udelay(5);
+			continue;
+		}
+
 		/* Snapshot guest USERD.GP_PUT once. */
 		{
 			u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
@@ -2121,6 +2245,18 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 					    m->vm_id, guest_gp_put, entries);
 			return;
 		}
+		if (ch->last_gp_put != 0u && mdev_shadow_ring_restarted(m, ch, guest_gp_put)) {
+			ch->last_gp_put = 0u;
+			sc->gate_seq = 0ULL;
+		}
+		if ((guest_gp_put + entries - ch->last_gp_put) % entries > entries / 2u) {
+			/* Windows took back entries after mdev_shadow_claim_gpes_locked()
+			 * had checked them, so they run although the guest reuses their
+			 * slots. Follow GP_PUT; otherwise the difference looks like a full
+			 * ring and every old entry runs again. */
+			ch->last_gp_put = guest_gp_put;
+			mdev_shadow_write_gp_get(m, ch, guest_gp_put);
+		}
 		if (guest_gp_put == ch->last_gp_put) {
 			mutex_unlock(&m->chan_lock);
 			return;
@@ -2135,14 +2271,15 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		 * batching contiguous GPEs in up-to-64-entry chunks to cut VA-walk/PRAMIN churn. */
 		cur = ch->last_gp_put;
 		batch_pb_ext_base = ch->gp_pb_ext_base;
-		while (cur != guest_gp_put && ok_all) {
+		while (cur != guest_gp_put && ok_all && !gated && !full) {
 			u32 *gpe_buf = sc->snap_gpe_raw;
 			u32 avail = (guest_gp_put > cur) ? (guest_gp_put - cur) : (entries - cur);
 			u32 chunk_cnt = min_t(u32, avail, 64u);
 			u32 gi;
 
-			if (mdev_ce_rw_va(m, ch, ch->gp_offset + (u64)cur * 8ULL,
-					  gpe_buf, (size_t)chunk_cnt * 8u, false)) {
+			rd_rc = mdev_ce_rw_va(m, ch, ch->gp_offset + (u64)cur * 8ULL,
+					      gpe_buf, (size_t)chunk_cnt * 8u, false);
+			if (rd_rc) {
 				ok_all = false;
 				break;
 			}
@@ -2153,7 +2290,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				u32 dw;
 
 				if (snap_cnt >= VGPU_CE_SHADOW_MAX_BATCH_GPES) {
-					ok_all = false;
+					full = true;
 					break;
 				}
 				if ((gpe0 & 3u) != 0u || (gpe1 & (1u << 8)) != 0u) {
@@ -2185,7 +2322,10 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 						((u64)(gpe1 & 0xffu) << 32) | (u64)(gpe0 & ~3u);
 					if (total_dw > VGPU_CE_SHADOW_PB_CAP_DW - overhead_dw ||
 					    dw > VGPU_CE_SHADOW_PB_CAP_DW - overhead_dw - total_dw) {
-						ok_all = false;
+						if (snap_cnt > 0u)
+							full = true;
+						else
+							ok_all = false;
 						break;
 					}
 					sc->snap_gpes[snap_cnt].gpe0 = gpe0;
@@ -2193,20 +2333,141 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 					sc->snap_gpes[snap_cnt].pb_va = pb_va;
 					sc->snap_gpes[snap_cnt].dw = dw;
 					sc->snap_gpes[snap_cnt].rel_off_dw = 0;
+					sc->snap_gpes[snap_cnt].ring_idx = cur + gi;
+					sc->snap_gpes[snap_cnt].pb_ext_base = batch_pb_ext_base;
 					total_dw += dw;
 					nonempty_cnt++;
 					snap_cnt++;
 				}
+				if (gpe1 & VGPU_GP_ENTRY1_SYNC_WAIT) {
+					/* The GPU fetches nothing after this entry until
+					 * the work before it is done. Windows relies on
+					 * that: to preempt a waiting packet, it overwrites
+					 * the packet's entry with a NOP and submits the
+					 * packet again later. An early copy would run it
+					 * twice. */
+					u32 next = (cur + gi + 1u) % entries;
+
+					gated = true;
+					split = next != guest_gp_put;
+					guest_gp_put = next;
+					break;
+				}
+			}
+			if (full) {
+				/* The rescan below submits the rest. */
+				guest_gp_put = (cur + gi) % entries;
+				split = true;
 			}
 			cur = (cur + chunk_cnt) % entries;
 		}
+		if (rd_rc && read_rounds < 100u) {
+			/* The guest does not ring again for an entry that this side could
+			 * not read, so do not drop it. */
+			read_rounds++;
+			mutex_unlock(&m->chan_lock);
+			usleep_range(100, 300);
+			continue;
+		}
 		if (!ok_all) {
+			pr_warn_ratelimited("vgpu_rs[vm%u]: shadow CE dropped submission tok=0x%x rc=%d put=%u last=%u\n",
+					    m->vm_id, host_tok, rd_rc, guest_gp_put, ch->last_gp_put);
 			mutex_unlock(&m->chan_lock);
 			atomic64_inc(&m->prof_ce_ops);
 			atomic64_add(ktime_get_ns() - ce_t0, &m->prof_ce_ns);
 			return;
 		}
 
+		/* Copy every guest pushbuffer ONCE; all later steps use this copy. */
+		if (m->ce_orig_scratch_dw < total_dw) {
+			size_t new_dw = max_t(size_t, total_dw, 256u);
+			u32 *nb = kvmalloc_array(new_dw, sizeof(u32), GFP_KERNEL);
+
+			if (nb) {
+				kvfree(m->ce_orig_scratch);
+				m->ce_orig_scratch = nb;
+				m->ce_orig_scratch_dw = new_dw;
+			} else {
+				ok_all = false;
+			}
+		}
+		total_dw = 0;
+		needs_tables = false;
+		for (j = 0; j < snap_cnt && ok_all; j++) {
+			struct vgpu_ce_shadow_snap_gpe *g = &sc->snap_gpes[j];
+			struct vgpu_ce_shadow_snap_gpe *prev = j ? g - 1 : NULL;
+			u32 *src = m->ce_orig_scratch + total_dw;
+			u32 order;
+
+			g->src_off_dw = total_dw;
+			/* Windows pads with runs of entries that name one pushbuffer. */
+			if (prev && prev->pb_va == g->pb_va && prev->dw == g->dw) {
+				memcpy(src, m->ce_orig_scratch + prev->src_off_dw,
+				       (size_t)g->dw * sizeof(u32));
+			} else {
+				rd_rc = mdev_ce_rw_va(m, ch, g->pb_va, src,
+						      (size_t)g->dw * sizeof(u32), false);
+				if (rd_rc) {
+					ok_all = false;
+					break;
+				}
+			}
+			order = vgpu_ce_pb_order_v1(src, g->dw);
+			invalidated |= writes && (order & VGPU_CE_PB_INVALIDATES);
+			/* A batch that writes page tables must not signal before the mirror
+			 * has the new entries: other channels wait for that semaphore and
+			 * would run on the old mirror. Nor may it use a mapping that it has
+			 * just changed: Windows maps a page, fills it by virtual address and
+			 * unmaps it in one batch. End this batch before either; the rescan
+			 * below submits the rest after the reconciliation. */
+			if (writes && ((order & VGPU_CE_PB_SIGNALS) ||
+				       (invalidated && (order & VGPU_CE_PB_USES_VA)))) {
+				snap_cnt = j;
+				nonempty_cnt = j;
+				guest_gp_put = g->ring_idx;
+				batch_pb_ext_base = g->pb_ext_base;
+				split = true;
+				gated = false;
+				break;
+			}
+			writes |= (order & VGPU_CE_PB_WRITES) != 0u;
+			needs_tables |= (order & (VGPU_CE_PB_SIGNALS | VGPU_CE_PB_USES_VA)) != 0u;
+			total_dw += g->dw;
+		}
+		if (ok_all && needs_tables && ch->ce_dirty_state != 0u) {
+			/* The writes before this signal or virtual access have not completed
+			 * yet, for example because they wait for a semaphore. Hold it back. */
+			ch->rescan_requested = true;
+			if (hold_rounds >= 40u) {
+				if (!READ_ONCE(m->rescan_work_stop))
+					schedule_work(&m->shadow_rescan_work);
+				mutex_unlock(&m->chan_lock);
+				return;
+			}
+			hold_rounds++;
+			mutex_unlock(&m->chan_lock);
+			usleep_range(200, 500);
+			continue;
+		}
+		if (rd_rc && read_rounds < 100u) {
+			/* The guest does not ring again for an entry that this side could
+			 * not read, so do not drop it. */
+			read_rounds++;
+			mutex_unlock(&m->chan_lock);
+			usleep_range(100, 300);
+			continue;
+		}
+		if (!ok_all) {
+			pr_warn_ratelimited("vgpu_rs[vm%u]: shadow CE dropped submission tok=0x%x rc=%d put=%u last=%u\n",
+					    m->vm_id, host_tok, rd_rc, guest_gp_put, ch->last_gp_put);
+			mutex_unlock(&m->chan_lock);
+			atomic64_inc(&m->prof_ce_ops);
+			atomic64_add(ktime_get_ns() - ce_t0, &m->prof_ce_ns);
+			return;
+		}
+
+		sc->snap_cnt = snap_cnt;
+		sc->snap_gated = gated;
 		total_dw += overhead_dw;
 		need_gpes = nonempty_cnt + 1u + (need_restore ? 1u : 0u);
 
@@ -2297,32 +2558,16 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		}
 		for (j = 0; j < snap_cnt && ok_all; j++) {
 			struct vgpu_ce_shadow_snap_gpe *g = &sc->snap_gpes[j];
+			u32 *src = m->ce_orig_scratch + g->src_off_dw;
 			uint32_t dirty_u32 = 0u;
 			int32_t s_rc;
 
-			if (m->ce_orig_scratch_dw < g->dw) {
-				size_t new_dw = max_t(size_t, g->dw, 256u);
-				u32 *nb = kvmalloc_array(new_dw, sizeof(u32), GFP_KERNEL);
-				if (!nb) {
-					ok_all = false;
-					break;
-				}
-				kvfree(m->ce_orig_scratch);
-				m->ce_orig_scratch = nb;
-				m->ce_orig_scratch_dw = new_dw;
-			}
-			if (mdev_ce_rw_va(m, ch, g->pb_va, m->ce_orig_scratch,
-					  (size_t)g->dw * sizeof(u32), false)) {
-				ok_all = false;
-				break;
-			}
-			s_rc = vgpu_ce_scan_pb_v1(m->ce_batch_state, &scan_ops,
-						  m->ce_orig_scratch, g->dw, &dirty_u32);
+			s_rc = vgpu_ce_scan_pb_v1(m->ce_batch_state, &scan_ops, src, g->dw, &dirty_u32);
 			if (s_rc != VGPU_OK) {
 				ok_all = false;
 				break;
 			}
-			if (vgpu_ce_shadow_pb_copy_in(sc, pb_cursor, m->ce_orig_scratch, g->dw) != 0) {
+			if (vgpu_ce_shadow_pb_copy_in(sc, pb_cursor, src, g->dw) != 0) {
 				ok_all = false;
 				break;
 			}
@@ -2739,18 +2984,25 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			    m->chans[wait_ci].active &&
 			    m->chans[wait_ci].submit.incarnation == wait_incarnation &&
 			    m->chans[wait_ci].pending_submit_seq == 0ULL &&
-			    m->chans[wait_ci].rescan_requested) {
+			    (m->chans[wait_ci].rescan_requested || split || !committed)) {
 				if (rescan_rounds < 64u) {
 					m->chans[wait_ci].rescan_requested = false;
 					do_rescan = true;
 					rescan_rounds++;
 				} else {
+					m->chans[wait_ci].rescan_requested = true;
 					schedule_work(&m->shadow_rescan_work);
 				}
 			}
 			mutex_unlock(&m->chan_lock);
-			if (do_rescan)
+			if (do_rescan) {
+				/* Another channel's reconciliation can start between the
+				 * preparation and the commit, which then refuses. The guest
+				 * does not ring again, so try again here. */
+				if (!committed)
+					usleep_range(100, 300);
 				continue;
+			}
 		}
 		return;
 	}
@@ -2759,8 +3011,11 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 void mdev_shadow_rescan_work_fn(struct work_struct *work)
 {
 	struct vgpu_rs_mdev *m = container_of(work, struct vgpu_rs_mdev, shadow_rescan_work);
+	bool gated;
 	u32 ci;
 
+again:
+	gated = false;
 	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 		u32 tok = 0u;
 		bool do_rescan = false;
@@ -2776,7 +3031,14 @@ void mdev_shadow_rescan_work_fn(struct work_struct *work)
 		    m->chans[ci].shadow &&
 		    m->chans[ci].submit.lifecycle == VGPU_CHAN_LC_ACTIVE &&
 		    m->chans[ci].pending_submit_seq == 0ULL &&
-		    m->chans[ci].rescan_requested) {
+		    m->chans[ci].rescan_requested &&
+		    mdev_shadow_gated(m->chans[ci].shadow)) {
+			gated = true;
+		} else if (m->chans[ci].active &&
+			   m->chans[ci].shadow &&
+			   m->chans[ci].submit.lifecycle == VGPU_CHAN_LC_ACTIVE &&
+			   m->chans[ci].pending_submit_seq == 0ULL &&
+			   m->chans[ci].rescan_requested) {
 			m->chans[ci].rescan_requested = false;
 			if (m->chans[ci].token_bound) {
 				tok = m->chans[ci].work_token;
@@ -2815,5 +3077,10 @@ void mdev_shadow_rescan_work_fn(struct work_struct *work)
 				wake_up_all(&m->doorbell_wq);
 			mutex_unlock(&m->chan_lock);
 		}
+	}
+	if (gated) {
+		/* No doorbell comes when the gate opens. */
+		usleep_range(50, 100);
+		goto again;
 	}
 }

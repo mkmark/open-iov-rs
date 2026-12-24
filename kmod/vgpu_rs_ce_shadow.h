@@ -36,6 +36,10 @@
 #define VGPU_CE_SHADOW_MAX_PER_VM     64u
 #define VGPU_CE_SHADOW_MAX_PER_PF     192u
 #define VGPU_CE_SHADOW_MAX_BATCH_GPES 1024u
+/* Page-table pages one batch may touch (CE_BATCH_MAX_DIRTY_PAGES). Beyond it all
+ * mirrored tables are read again, which takes hundreds of milliseconds. */
+#define VGPU_CE_MAX_DIRTY_PAGES	      256u
+#define VGPU_GP_ENTRY1_SYNC_WAIT      BIT(31)
 #define VGPU_CE_SHADOW_SLOT_COUNT     256u
 #define VGPU_CE_SHADOW_SLOT_STRIDE    0x00200000ULL
 
@@ -45,6 +49,9 @@ struct vgpu_ce_shadow_snap_gpe {
 	u64 pb_va;
 	u32 dw;
 	u32 rel_off_dw;
+	u32 src_off_dw; /* offset of the copied pushbuffer in m->ce_orig_scratch */
+	u32 ring_idx;	/* guest GPFIFO index of this entry */
+	u64 pb_ext_base; /* pushbuffer VA bits [56:40] in effect at this entry */
 };
 
 struct vgpu_ce_shadow_chan {
@@ -113,6 +120,9 @@ struct vgpu_ce_shadow_chan {
 
 	/* Reusable per-channel GPE snapshot array (used under chan_lock). */
 	struct vgpu_ce_shadow_snap_gpe *snap_gpes;
+	u32 snap_cnt;	 /* entries in snap_gpes of the submission being prepared */
+	bool snap_gated; /* the submission being prepared ends at a SYNC=WAIT entry */
+	u64 gate_seq;	 /* read no guest entry until this submission has completed */
 	u32 snap_gpe_raw[64 * 2];
 
 	/* Staged unpublished transaction metadata (populated while ring is Sealed). */
@@ -123,7 +133,7 @@ struct vgpu_ce_shadow_chan {
 
 	/* Deferred-submit owned dirty-page snapshot (never aliases m->ce_batch_dirty_pages
 	 * across chan_lock drop, Astra PR #4 Round-1). */
-	u64 staged_dirty_pages[32];
+	u64 staged_dirty_pages[VGPU_CE_MAX_DIRTY_PAGES];
 	u32 staged_dirty_cnt;
 	bool staged_dirty_full;
 
