@@ -502,9 +502,9 @@ struct vgpu_rs_mdev {
 		u32 hp;
 		u32 ho;
 		u32 eng_type;
-	} tsgs[128];
-	u32 tu102_preempt_hc[128]; /* chan_lock scratch for mdev_sync_all_vas Turing TSG preempts */
-	u32 tu102_preempt_hp[128];
+	} tsgs[VGPU_MDEV_MAX_CHANS]; /* as many as channels: most groups hold one */
+	u32 tu102_preempt_hc[VGPU_MDEV_MAX_CHANS]; /* chan_lock scratch for mdev_sync_all_vas Turing TSG preempts */
+	u32 tu102_preempt_hp[VGPU_MDEV_MAX_CHANS];
 	u32 emul_golden_hc;
 	u32 emul_golden_ho;
 	struct work_struct shadow_rescan_work;
