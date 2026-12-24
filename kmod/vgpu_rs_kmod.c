@@ -3618,10 +3618,23 @@ static void __exit vgpu_rs_exit(void)
 	cleanup_dev(g_dev);
 	g_dev = NULL;
 	vgpu_rs_mdev_compat_exit();
+	vgpu_rs_db_wq_exit();
 	pr_info("vgpu_rs: unloaded cleanly\n");
 }
 
-module_init(vgpu_rs_init);
+static int __init vgpu_rs_module_init(void)
+{
+	int rc = vgpu_rs_db_wq_init();
+
+	if (rc)
+		return rc;
+	rc = vgpu_rs_init();
+	if (rc)
+		vgpu_rs_db_wq_exit();
+	return rc;
+}
+
+module_init(vgpu_rs_module_init);
 module_exit(vgpu_rs_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");

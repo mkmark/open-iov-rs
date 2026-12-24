@@ -1573,6 +1573,7 @@ static int vgpu_vfio_init(struct vfio_device *vdev)
 	struct vgpu_rs_mdev *m = container_of(vdev, struct vgpu_rs_mdev, vdev);
 
 	INIT_WORK(&m->shadow_rescan_work, mdev_shadow_rescan_work_fn);
+	mdev_db_work_init(m);
 	return 0;
 }
 
@@ -1624,6 +1625,7 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 
 	mutex_lock(&m->chan_lock);
 	WRITE_ONCE(m->rescan_work_stop, false);
+	mdev_db_work_start(m);
 	if (m->teardown_quarantined ||
 	    !d || READ_ONCE(d->pf_fatal_reset) ||
 	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING ||
@@ -2432,6 +2434,7 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 		mutex_lock(&m->chan_lock);
 		WRITE_ONCE(m->rescan_work_stop, true);
 		mutex_unlock(&m->chan_lock);
+		mdev_db_work_stop(m);
 		cancel_work_sync(&m->shadow_rescan_work);
 		if (m->gsp_thread) {
 			kthread_stop(m->gsp_thread);
@@ -3961,6 +3964,7 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 	mutex_lock(&m->chan_lock);
 	WRITE_ONCE(m->rescan_work_stop, true);
 	mutex_unlock(&m->chan_lock);
+	mdev_db_work_stop(m);
 	cancel_work_sync(&m->shadow_rescan_work);
 
 	/* Resume cleanly from SysUnpinned (if already closed) or drive Active -> SysUnpinned

@@ -411,6 +411,10 @@ void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count)
 		handled = vgpu_guest_bar0_read32(m->bar0_model, off, ktime_get_ns(), &val);
 		spin_unlock_irqrestore(&m->bar0_lock, flags);
 		if (handled == 1) {
+			/* NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE: the guest polls TRIGGER. */
+			if ((off == 0x00b830b0u || off == 0x000030b0u) &&
+			    atomic_read_acquire(&m->mmu_inval_done) != atomic_read(&m->mmu_inval_req))
+				val |= 0x80000000u;
 			put_unaligned_le32(val, dst);
 			return;
 		}
@@ -1251,6 +1255,205 @@ doorbell_out:
 	mdev_doorbell_exit(m);
 }
 
+/* Doorbells and TLB invalidates sync page tables and wait for copies, which can take
+ * half a second. A vCPU in a trapped write gets no interrupts for that time, and
+ * Windows stops with CLOCK_WATCHDOG_TIMEOUT after 24 clock ticks (375 ms).
+ *
+ * So a worker does it. The vCPU waits for a doorbell, because the next one may need
+ * the page tables this one writes, but not longer than VGPU_DB_WAIT_MS. After that
+ * the later doorbells wait for the late one in their workers. */
+#define VGPU_DB_WAIT_MS 50u
+#define VGPU_DB_LATE_MS 1000u
+static struct workqueue_struct *vgpu_db_wq;
+
+int vgpu_rs_db_wq_init(void)
+{
+	vgpu_db_wq = alloc_workqueue("vgpu_rs_db", WQ_UNBOUND | WQ_HIGHPRI, 0);
+	return vgpu_db_wq ? 0 : -ENOMEM;
+}
+
+void vgpu_rs_db_wq_exit(void)
+{
+	if (vgpu_db_wq)
+		destroy_workqueue(vgpu_db_wq);
+	vgpu_db_wq = NULL;
+}
+
+/* Is a doorbell of a slot other than `self` unfinished that came before number `seq`
+ * and that its vCPU left? */
+static bool mdev_db_late_before(struct vgpu_rs_mdev *m, const struct vgpu_db_slot *self,
+				u64 seq)
+{
+	bool late = false;
+	u32 k;
+
+	spin_lock(&m->db_slot_lock);
+	for (k = 0; k < ARRAY_SIZE(m->db_slots); k++)
+		if (&m->db_slots[k] != self && m->db_slots[k].late != 0ULL &&
+		    m->db_slots[k].late < seq)
+			late = true;
+	spin_unlock(&m->db_slot_lock);
+	return late;
+}
+
+static void mdev_db_work_fn(struct work_struct *work)
+{
+	struct vgpu_db_slot *s = container_of(work, struct vgpu_db_slot, work);
+	struct vgpu_rs_mdev *m = s->m;
+	u64 first, req;
+
+	spin_lock(&m->db_slot_lock);
+	first = s->first;
+	req = s->req;
+	spin_unlock(&m->db_slot_lock);
+	if (mdev_db_late_before(m, s, first))
+		(void)wait_event_timeout(m->db_done_wq, !mdev_db_late_before(m, s, first),
+					 msecs_to_jiffies(VGPU_DB_LATE_MS));
+	mdev_handle_doorbell(m, s->off, s->tok);
+	spin_lock(&m->db_slot_lock);
+	WRITE_ONCE(s->done, req);
+	if (s->late <= req)
+		s->late = s->late_last > req ? s->late_last : 0ULL;
+	spin_unlock(&m->db_slot_lock);
+	wake_up_all(&m->db_done_wq);
+}
+
+static void mdev_mmu_inval_work_fn(struct work_struct *work)
+{
+	struct vgpu_rs_mdev *m = container_of(work, struct vgpu_rs_mdev, mmu_inval_work);
+	int req = atomic_read_acquire(&m->mmu_inval_req);
+
+	/* Join the same admission/drain barrier as doorbells so teardown
+	 * cannot race BAR1/VAS hardware sync (Astra R5 #4, R11 #10). */
+	if (mdev_doorbell_enter(m)) {
+		(void)mdev_sync_bar1_hw(m);
+		mdev_mark_bar1_mapped_pts_dirty(m);
+		(void)mdev_sync_all_vas(m);
+		mdev_doorbell_exit(m);
+	}
+	atomic_set_release(&m->mmu_inval_done, req);
+	wake_up_all(&m->db_done_wq);
+}
+
+void mdev_db_work_init(struct vgpu_rs_mdev *m)
+{
+	u32 k;
+
+	spin_lock_init(&m->db_slot_lock);
+	init_waitqueue_head(&m->db_done_wq);
+	for (k = 0; k < ARRAY_SIZE(m->db_slots); k++) {
+		INIT_WORK(&m->db_slots[k].work, mdev_db_work_fn);
+		m->db_slots[k].m = m;
+	}
+	INIT_WORK(&m->mmu_inval_work, mdev_mmu_inval_work_fn);
+	atomic_set(&m->mmu_inval_req, 0);
+	atomic_set(&m->mmu_inval_done, 0);
+	m->db_work_stop = true;
+}
+
+void mdev_db_work_start(struct vgpu_rs_mdev *m)
+{
+	spin_lock(&m->db_slot_lock);
+	m->db_work_stop = false;
+	spin_unlock(&m->db_slot_lock);
+}
+
+/* No doorbell or invalidate of `m` is queued or running afterwards. */
+void mdev_db_work_stop(struct vgpu_rs_mdev *m)
+{
+	u32 k;
+
+	spin_lock(&m->db_slot_lock);
+	m->db_work_stop = true;
+	spin_unlock(&m->db_slot_lock);
+	for (k = 0; k < ARRAY_SIZE(m->db_slots); k++)
+		cancel_work_sync(&m->db_slots[k].work);
+	cancel_work_sync(&m->mmu_inval_work);
+	/* Cancelled doorbells never finish: nobody may wait for them later. */
+	spin_lock(&m->db_slot_lock);
+	for (k = 0; k < ARRAY_SIZE(m->db_slots); k++) {
+		WRITE_ONCE(m->db_slots[k].done, m->db_slots[k].req);
+		m->db_slots[k].late = 0ULL;
+	}
+	spin_unlock(&m->db_slot_lock);
+	atomic_set_release(&m->mmu_inval_done, atomic_read(&m->mmu_inval_req));
+	wake_up_all(&m->db_done_wq);
+}
+
+/* Have a worker ring, see VGPU_DB_WAIT_MS. A doorbell that is still queued for the
+ * same channel covers this one: the handler reads GP_PUT when it starts. */
+static void mdev_queue_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 tok)
+{
+	struct vgpu_db_slot *s = NULL;
+	bool stop;
+	u64 req = 0;
+	u32 k;
+
+	spin_lock(&m->db_slot_lock);
+	stop = m->db_work_stop;
+	for (k = 0; !stop && k < ARRAY_SIZE(m->db_slots); k++) {
+		struct vgpu_db_slot *c = &m->db_slots[k];
+
+		if (c->req != 0ULL && c->tok == tok && c->off == off) {
+			s = c;
+			break;
+		}
+		if (!s && c->done == c->req && !work_busy(&c->work))
+			s = c;
+	}
+	if (s) {
+		s->off = off;
+		s->tok = tok;
+		req = ++m->db_seq;
+		s->req = req;
+		if (queue_work(vgpu_db_wq, &s->work))
+			s->first = req;
+	}
+	spin_unlock(&m->db_slot_lock);
+	if (!s) {
+		/* More channels ring at once than there are slots. */
+		if (!stop)
+			mdev_handle_doorbell(m, off, tok);
+		return;
+	}
+
+	if (wait_event_timeout(m->db_done_wq, READ_ONCE(s->done) >= req,
+			       msecs_to_jiffies(VGPU_DB_WAIT_MS)))
+		return;
+	spin_lock(&m->db_slot_lock);
+	if (s->done < req) {
+		if (s->late == 0ULL)
+			s->late = req;
+		s->late_last = max(s->late_last, req);
+	}
+	spin_unlock(&m->db_slot_lock);
+}
+
+static bool mdev_mmu_inval_covered(struct vgpu_rs_mdev *m, int req)
+{
+	return atomic_read_acquire(&m->mmu_inval_done) - req >= 0;
+}
+
+/* Have a worker invalidate, see VGPU_DB_WAIT_MS. After that the guest reads TRIGGER as
+ * still set. Not waiting at all made small copies take twice as long: the invalidate
+ * then overlaps doorbells, which wait for its locks and sync the page tables again. */
+static void mdev_queue_mmu_inval(struct vgpu_rs_mdev *m)
+{
+	bool stop;
+	int req = 0;
+
+	spin_lock(&m->db_slot_lock);
+	stop = m->db_work_stop;
+	if (!stop) {
+		req = atomic_inc_return(&m->mmu_inval_req);
+		queue_work(vgpu_db_wq, &m->mmu_inval_work);
+	}
+	spin_unlock(&m->db_slot_lock);
+	if (!stop)
+		(void)wait_event_timeout(m->db_done_wq, mdev_mmu_inval_covered(m, req),
+					 msecs_to_jiffies(VGPU_DB_WAIT_MS));
+}
+
 void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t count)
 {
 	/* 1. MSI-X table */
@@ -1360,17 +1563,10 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 			wake_up_interruptible(&m->gsp_wq);
 			break;
 		case VGPU_TRAP_MMU_INVALIDATE:
-			/* Join the same admission/drain barrier as doorbells so teardown
-			 * cannot race BAR1/VAS hardware sync (Astra R5 #4, R11 #10). */
-			if (mdev_doorbell_enter(m)) {
-				(void)mdev_sync_bar1_hw(m);
-				mdev_mark_bar1_mapped_pts_dirty(m);
-				(void)mdev_sync_all_vas(m);
-				mdev_doorbell_exit(m);
-			}
+			mdev_queue_mmu_inval(m);
 			break;
 		case VGPU_TRAP_DOORBELL:
-			mdev_handle_doorbell(m, off, act.arg_u32);
+			mdev_queue_doorbell(m, off, act.arg_u32);
 			break;
 		default:
 			break;

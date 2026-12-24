@@ -246,6 +246,8 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 			 void *buf, size_t len, bool write);
 int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len);
 void vgpu_rs_host_poll_events(struct vgpu_rs_dev *d);
+int vgpu_rs_db_wq_init(void);
+void vgpu_rs_db_wq_exit(void);
 void mdev_queue_gsp_event(struct vgpu_rs_dev *d, u32 fn, const u8 *payload, size_t len);
 int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 			 const void *req, size_t req_len,

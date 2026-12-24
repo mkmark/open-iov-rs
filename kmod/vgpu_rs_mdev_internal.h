@@ -198,6 +198,21 @@ struct vgpu_contig_owner {
 	u64 tx_id;  /* ALLOC transaction that made the copy, 0 for a control */
 };
 
+/* A doorbell taken off the vCPU. One slot per channel that rings, so that the
+ * channels stay as independent as with one vCPU for each. */
+#define VGPU_MDEV_DB_SLOTS 64u
+struct vgpu_db_slot {
+	struct work_struct work;
+	struct vgpu_rs_mdev *m;
+	u32 off;
+	u32 tok;
+	u64 first;      /* order number of the first doorbell the queued work covers */
+	u64 req;        /* and of the last one */
+	u64 done;       /* order number the handler has covered */
+	u64 late;       /* first unfinished one that its vCPU left, 0 if none */
+	u64 late_last;  /* and the last one */
+};
+
 struct vgpu_rs_mdev {
 	struct vfio_device vdev;
 	struct mdev_device *mdev;
@@ -534,6 +549,14 @@ struct vgpu_rs_mdev {
 	u32 emul_golden_ho;
 	struct work_struct shadow_rescan_work;
 	bool rescan_work_stop;
+	spinlock_t db_slot_lock;        /* protects db_slots and db_seq */
+	u64 db_seq;
+	wait_queue_head_t db_done_wq;
+	struct vgpu_db_slot db_slots[VGPU_MDEV_DB_SLOTS];
+	bool db_work_stop;              /* db_slot_lock-protected */
+	struct work_struct mmu_inval_work;
+	atomic_t mmu_inval_req;         /* TLB invalidates the guest triggered */
+	atomic_t mmu_inval_done;        /* value of mmu_inval_req they are finished up to */
 
 	/* Tracked SET_PAGE_DIRECTORY VAS roots (UVM / user VASes populated after SET_PAGE_DIR) */
 	struct {
@@ -960,6 +983,9 @@ void mdev_cfg_write_bytes(struct vgpu_rs_mdev *m, loff_t off,
 				 const u8 *src, size_t len);
 void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count);
 void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t count);
+void mdev_db_work_init(struct vgpu_rs_mdev *m);
+void mdev_db_work_start(struct vgpu_rs_mdev *m);
+void mdev_db_work_stop(struct vgpu_rs_mdev *m);
 void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 				 void *buf, size_t count, bool write,
 				 atomic64_t *ops_cnt, atomic64_t *ns_cnt);
