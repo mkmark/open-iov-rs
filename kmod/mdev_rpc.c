@@ -3535,7 +3535,8 @@ static bool mdev_gsp_work_pending(struct vgpu_rs_mdev *m)
 {
 	return kthread_should_stop() || atomic_xchg(&m->gsp_kick, 0) ||
 	       READ_ONCE(m->reset_req_gen) > READ_ONCE(m->reset_done_gen) ||
-	       READ_ONCE(m->pending_rmargs_gpa) != 0;
+	       READ_ONCE(m->pending_rmargs_gpa) != 0 ||
+	       READ_ONCE(m->gsp_event_count) != 0u;
 }
 
 /* Poll quickly until the window closes, other work arrives, or the 1 ms pass is
@@ -3562,6 +3563,91 @@ static bool mdev_irq_poll_fast(struct vgpu_rs_mdev *m)
 	}
 	WRITE_ONCE(m->irq_poll_hot, false);
 	return ran;
+}
+
+#define GSP_EVENTS_MAX 256u
+
+struct mdev_gsp_event {
+	struct list_head node;
+	u32 fn;
+	u32 client;	/* host client named by the event, or 0 */
+	size_t len;
+	u8 data[];
+};
+
+/* Keep a firmware event for the GSP thread of the VM it belongs to. */
+void mdev_queue_gsp_event(struct vgpu_rs_dev *d, u32 fn, const u8 *payload, size_t len)
+{
+	struct mdev_gsp_event *ev;
+	struct vgpu_rs_mdev *m;
+	unsigned long flags;
+	u32 client = 0u;
+	u32 vm = vgpu_event_vm(fn, payload, len, &client);
+
+	if (!vm || vm >= ARRAY_SIZE(g_active_mdevs))
+		return;
+	ev = kmalloc(struct_size(ev, data, len), GFP_KERNEL);
+	if (!ev)
+		return;
+	ev->fn = fn;
+	ev->client = client;
+	ev->len = len;
+	memcpy(ev->data, payload, len);
+	spin_lock_irqsave(&g_nonstall_lock, flags);
+	m = g_active_mdevs[vm];
+	if (m && m->parent == d && m->gsp_event_count < GSP_EVENTS_MAX) {
+		list_add_tail(&ev->node, &m->gsp_events);
+		m->gsp_event_count++;
+		ev = NULL;
+		wake_up(&m->gsp_wq);
+	}
+	spin_unlock_irqrestore(&g_nonstall_lock, flags);
+	if (ev) {
+		pr_warn_ratelimited("vgpu_rs[vm%u]: firmware event 0x%x dropped\n", vm, fn);
+		kfree(ev);
+	}
+}
+
+/* Send the kept events to the guest, or only free them. */
+static void mdev_flush_gsp_events(struct vgpu_rs_mdev *m, bool send)
+{
+	struct mdev_gsp_event *ev, *tmp;
+	unsigned long flags;
+	LIST_HEAD(list);
+
+	if (!READ_ONCE(m->gsp_event_count))
+		return;
+	spin_lock_irqsave(&g_nonstall_lock, flags);
+	list_splice_init(&m->gsp_events, &list);
+	m->gsp_event_count = 0u;
+	spin_unlock_irqrestore(&g_nonstall_lock, flags);
+
+	list_for_each_entry_safe(ev, tmp, &list, node) {
+		u32 client = 0u;
+		size_t cap = ev->len + 64u, len = 0;
+		u8 *out = NULL;
+		int rc = VGPU_OK;
+
+		list_del(&ev->node);
+		if (send && ev->client) {
+			mutex_lock(&m->map_lock);
+			rc = vgpu_handlemap_guest_of(m->hmap, m->vm_id, m->generation,
+						     ev->client, &client);
+			mutex_unlock(&m->map_lock);
+		}
+		/* No mapping: the guest has freed that client since. */
+		if (send && rc == VGPU_OK)
+			out = kmalloc(cap, GFP_KERNEL);
+		if (out && vgpu_event_translate(ev->fn, ev->data, ev->len, client,
+						m->q_r620 ? 1u : 0u, out, cap, &len) == VGPU_OK) {
+			if (m->q_r620)
+				(void)r620_send(m, ev->fn, 0u, 0u, out, len);
+			else
+				(void)guest_post_status_record(m, ev->fn, 0u, 0u, out, len);
+		}
+		kfree(out);
+		kfree(ev);
+	}
 }
 
 int vgpu_rs_gsp_thread(void *data)
@@ -3679,8 +3765,12 @@ int vgpu_rs_gsp_thread(void *data)
 
 		if (READ_ONCE(m->queue_linked) && mdev_rpc_dispatch_allowed(m)) {
 			guest_poll_cmd_queue(m);
+			vgpu_rs_host_poll_events(m->parent);
+			mdev_flush_gsp_events(m, true);
 			mdev_poll_phys_nonstall_irqs(m->parent);
 			mdev_reap_all_shadows(m);
+		} else {
+			mdev_flush_gsp_events(m, false);
 		}
 
 		if (mdev_irq_poll_fast(m))
@@ -3694,6 +3784,7 @@ int vgpu_rs_gsp_thread(void *data)
 	if (m->vm_id < ARRAY_SIZE(g_active_mdevs) && g_active_mdevs[m->vm_id] == m)
 		g_active_mdevs[m->vm_id] = NULL;
 	spin_unlock_irqrestore(&g_nonstall_lock, ns_flags);
+	mdev_flush_gsp_events(m, false);
 	pr_info("vgpu_rs[vm%u]: GSP proxy kthread stopped\n", m->vm_id);
 	return 0;
 }

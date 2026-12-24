@@ -15,6 +15,7 @@ pub mod ga102;
 pub mod gb10;
 pub mod gb202;
 pub mod guest_boot;
+pub mod guest_event;
 pub mod host_boot;
 pub mod mdev_ce;
 pub mod mdev_mmu;

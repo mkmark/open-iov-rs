@@ -111,6 +111,9 @@ pub const EV_RUN_CPU_SEQUENCER: u32 = 0x1002;
 /// `NV_VGPU_MSG_EVENT_POST_EVENT` (`0x1003`).
 pub const EV_POST_EVENT: u32 = 0x1003;
 
+/// `NV_VGPU_MSG_EVENT_RC_TRIGGERED`: a channel was stopped after an error.
+pub const EV_RC_TRIGGERED: u32 = 0x1004;
+
 /// `NV_VGPU_MSG_EVENT_OS_ERROR_LOG` (`0x1006`).
 pub const EV_OS_ERROR_LOG: u32 = 0x1006;
 

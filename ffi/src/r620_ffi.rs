@@ -5,6 +5,7 @@
 use core::ptr;
 use core::slice;
 
+use vgpu_hw::guest_event::{event_client, event_vm, translate_event};
 use vgpu_hw::r620::{
     self, RecordKind, RequestAction, TX_HDR, decode_record, encode_gmcapi_reply, encode_rpc,
     encode_tx_header, is_r620_args, parse_args, request_len, translate_reply, translate_request,
@@ -248,6 +249,60 @@ pub unsafe extern "C" fn vgpu_r620_reply(
         return VGPU_ERR_INVAL;
     };
     let Some(n) = translate_reply(function, guest, fw, out) else {
+        return VGPU_ERR_BUF_TOO_SMALL;
+    };
+    // SAFETY: the caller guarantees `out_len`.
+    unsafe { store(out_len, n) }
+}
+
+/// VM that a firmware event belongs to, 0 if none. `*client` gets the host
+/// client it names, or 0.
+///
+/// # Safety
+/// `payload` must be readable for `len` bytes and `client` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_event_vm(
+    function: u32,
+    payload: *const u8,
+    len: usize,
+    client: *mut u32,
+) -> u32 {
+    // SAFETY: the caller guarantees `payload`.
+    let Some(payload) = (unsafe { input(payload, len) }) else {
+        return 0;
+    };
+    if client.is_null() || !client.is_aligned() {
+        return 0;
+    }
+    // SAFETY: checked above; the caller guarantees it is writable.
+    unsafe { client.write(event_client(function, payload).unwrap_or(0)) };
+    event_vm(function, payload).unwrap_or(0)
+}
+
+/// Rewrites a firmware event for its guest, see [`translate_event`].
+///
+/// # Safety
+/// `payload` must be readable for `len` bytes, `out` writable for `cap` bytes
+/// and disjoint from it, and `out_len` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_event_translate(
+    function: u32,
+    payload: *const u8,
+    len: usize,
+    client: u32,
+    r620: u32,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: the caller guarantees `payload`.
+    let payload = unsafe { input(payload, len) };
+    // SAFETY: the caller guarantees `out`, disjoint from `payload`.
+    let out = unsafe { output(out, cap) };
+    let (Some(payload), Some(out)) = (payload, out) else {
+        return VGPU_ERR_INVAL;
+    };
+    let Some(n) = translate_event(function, payload, client, r620 != 0, out) else {
         return VGPU_ERR_BUF_TOO_SMALL;
     };
     // SAFETY: the caller guarantees `out_len`.

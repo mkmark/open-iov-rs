@@ -484,11 +484,20 @@ static ptrdiff_t kmod_queue_poll_status(void *ctx, uint8_t *out, size_t cap)
 	d->stat_rp = new_rp;
 	publish_status_read_ptr(d, new_rp);
 
+	if (elem_count >= 1u) {
+		u32 fn = le32_to_cpu(*(const __le32 *)(out + 0x3c));
+		size_t len = le32_to_cpu(*(const __le32 *)(out + 0x38));
+
+		if (fn >= 0x1000u && len > 0x20u &&
+		    len - 0x20u <= (size_t)elem_count * VGPU_PAGE_SIZE - 0x50u)
+			mdev_queue_gsp_event(d, fn, out + 0x50, len - 0x20u);
+	}
+
 	/* Log GSP async events (including fn=4128 NOCAT during pre-INIT_DONE bring-up) */
 	if (elem_count >= 1u) {
 		u32 ev_fn = le32_to_cpu(*(const __le32 *)(out + 0x3c));
-		u32 ev_len = le32_to_cpu(*(const __le32 *)(out + 0x40));
-		u32 ev_res = le32_to_cpu(*(const __le32 *)(out + 0x44));
+		u32 ev_len = le32_to_cpu(*(const __le32 *)(out + 0x38));
+		u32 ev_res = le32_to_cpu(*(const __le32 *)(out + 0x40));
 		bool in_boot = READ_ONCE(d->boot_in_progress);
 		if ((ev_fn >= 4096u && ev_fn != 4128u) || in_boot) {
 			u32 w0 = le32_to_cpu(*(const __le32 *)(out + 0x50));
@@ -507,6 +516,14 @@ static ptrdiff_t kmod_queue_poll_status(void *ctx, uint8_t *out, size_t cap)
 			sbuf[slen] = '\0';
 			pr_warn("vgpu_rs: GSP_EVENT fn=%u(0x%x) res=0x%x len=%u w=[0x%x,0x%x,0x%x,0x%x] txt='%s'\n",
 				ev_fn, ev_fn, ev_res, ev_len, w0, w1, w2, w3, sbuf);
+			if (ev_fn == 0x1004u) { /* RC_TRIGGERED */
+				const __le32 *e = (const __le32 *)(out + 0x50);
+
+				pr_warn("vgpu_rs: channel error: engine=%u chid=0x%x type=%u scope=%u fault addr=0x%x%08x type=%u\n",
+					le32_to_cpu(e[0]), le32_to_cpu(e[1]), le32_to_cpu(e[4]),
+					le32_to_cpu(e[5]), le32_to_cpu(e[8]), le32_to_cpu(e[7]),
+					le32_to_cpu(e[9]));
+			}
 		}
 	}
 
@@ -1410,6 +1427,27 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 	}
 	mutex_unlock(&d->rpc_lock);
 	return rc;
+}
+
+/* Take events off the status queue. Between RPCs nobody else reads it. */
+void vgpu_rs_host_poll_events(struct vgpu_rs_dev *d)
+{
+	const struct msgq_tx_hdr *tx;
+	int i;
+
+	if (!d->gsp_booted || READ_ONCE(d->pf_fatal_reset) || !d->rpc_rx_buf ||
+	    !d->stat_linked)
+		return;
+	tx = chunk_page_va(&d->queue, VGPU_QUEUE_STAT_PAGE);
+	if (le32_to_cpu(READ_ONCE(tx->write_ptr)) == READ_ONCE(d->stat_rp))
+		return;
+	/* Whoever holds the lock waits for a reply and reads the queue. */
+	if (!mutex_trylock(&d->rpc_lock))
+		return;
+	for (i = 0; i < 32 && d->gsp_booted && !READ_ONCE(d->pf_fatal_reset); i++)
+		if (kmod_queue_poll_status(d, d->rpc_rx_buf, VGPU_RX_BUF_SIZE) <= 0)
+			break;
+	mutex_unlock(&d->rpc_lock);
 }
 
 /* Read which runlist serves which engine (NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE). */

@@ -630,6 +630,7 @@ size_t  vgpu_handlemap_storage_size(void);
 int32_t vgpu_handlemap_init(struct vgpu_handlemap *storage);
 int32_t vgpu_handlemap_insert(struct vgpu_handlemap *m, uint32_t vm_id, uint64_t generation, uint32_t guest_handle, uint32_t host_handle, uint32_t class_id);
 int32_t vgpu_handlemap_lookup(const struct vgpu_handlemap *m, uint32_t vm_id, uint64_t generation, uint32_t guest_handle, uint32_t *out_host, uint32_t *out_class);
+int32_t vgpu_handlemap_guest_of(const struct vgpu_handlemap *m, uint32_t vm_id, uint64_t generation, uint32_t host_handle, uint32_t *out_guest);
 int32_t vgpu_handlemap_remove(struct vgpu_handlemap *m, uint32_t vm_id, uint64_t generation, uint32_t guest_handle, uint32_t *out_host);
 size_t  vgpu_handlemap_purge_owner(struct vgpu_handlemap *m, uint32_t vm_id, uint64_t generation);
 
@@ -713,6 +714,11 @@ int32_t vgpu_r620_request(uint32_t function, uint8_t *guest, size_t len,
 int32_t vgpu_r620_reply(uint32_t function, const uint8_t *guest, size_t guest_len,
                         const uint8_t *fw, size_t fw_len,
                         uint8_t *out, size_t cap, size_t *out_len);
+/* Firmware events: owning VM (0 = none) and rewriting for that guest */
+uint32_t vgpu_event_vm(uint32_t function, const uint8_t *payload, size_t len, uint32_t *client);
+int32_t vgpu_event_translate(uint32_t function, const uint8_t *payload, size_t len,
+                             uint32_t client, uint32_t r620,
+                             uint8_t *out, size_t cap, size_t *out_len);
 int32_t vgpu_r620_encode_rpc(uint32_t function, uint32_t rpc_result, uint32_t rpc_seq,
                              const uint8_t *payload, size_t len,
                              uint8_t *out, size_t cap, size_t *out_total);

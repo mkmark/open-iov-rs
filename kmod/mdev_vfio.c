@@ -3613,6 +3613,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->reset_ok_gen = 0ULL;
 	m->reset_quarantined = false;
 	INIT_LIST_HEAD(&m->pin_list);
+	INIT_LIST_HEAD(&m->gsp_events);
 	m->pin_rb = RB_ROOT;
 	INIT_LIST_HEAD(&m->run_list);
 	INIT_LIST_HEAD(&m->var_run_list);

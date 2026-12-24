@@ -659,6 +659,42 @@ pub unsafe extern "C" fn vgpu_handlemap_lookup(
     }
 }
 
+/// Finds the guest handle of `(vm_id, generation)` that maps to `host_handle`.
+///
+/// # Safety
+/// `m` must be initialized; `out_guest` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_handlemap_guest_of(
+    m: *const VgpuHandleMap,
+    vm_id: u32,
+    generation: u64,
+    host_handle: u32,
+    out_guest: *mut u32,
+) -> i32 {
+    if out_guest.is_null() || !out_guest.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `hmap_ref` validates null, alignment, and magic.
+    let s = match unsafe { hmap_ref(m) } {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    let owner = OwnerKey {
+        vm: VmId(vm_id),
+        generation: Generation(generation),
+    };
+    let Some(gh) = s.map.guest_of(owner, host_handle) else {
+        return VGPU_ERR_NOT_FOUND;
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `out_guest` validated non-null and aligned.
+    unsafe {
+        ptr::write(out_guest, gh);
+    }
+    VGPU_OK
+}
+
 /// Removes `(vm_id, generation, guest_handle)` from Verus [`HandleMap`].
 ///
 /// # Safety

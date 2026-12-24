@@ -235,6 +235,33 @@ impl HandleMap {
         None
     }
 
+    /// Guest handle of `owner` that maps to `host_handle`.
+    pub fn guest_of(&self, owner: OwnerKey, host_handle: u32) -> (r: Option<u32>)
+        ensures
+            match r {
+                Some(gh) => exists|k: int|
+                    0 <= k < MAX_HANDLES
+                        && spec_handle_slot_matches(#[trigger] self.entries@[k], owner, gh)
+                        && self.entries@[k].host_handle == host_handle,
+                None => true,
+            },
+    {
+        let mut i: usize = 0;
+        while i < MAX_HANDLES
+            invariant
+                i <= MAX_HANDLES,
+            decreases MAX_HANDLES - i,
+        {
+            let e = self.entries[i];
+            if e.used && owner_eq(e.owner, owner) && e.host_handle == host_handle {
+                assert(spec_handle_slot_matches(self.entries@[i as int], owner, e.guest_handle));
+                return Some(e.guest_handle);
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Insert `(owner, guest_handle) -> (host_handle, class_id)`.
     ///
     /// Refuses `owner.vm == VmId(0)`, duplicate `(owner, guest_handle)`, or a

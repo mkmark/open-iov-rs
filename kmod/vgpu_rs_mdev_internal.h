@@ -269,6 +269,8 @@ struct vgpu_rs_mdev {
 	u64 last_nonstall_inj_ns; /* bar0_lock: last MSI-X sent for LEAF[0..1] */
 	bool nonstall_inj_held;   /* bar0_lock: an MSI-X was held back since then */
 	bool irq_poll_hot;      /* GSP thread is inside that window */
+	struct list_head gsp_events; /* g_nonstall_lock: firmware events to pass on */
+	u32 gsp_event_count;    /* g_nonstall_lock */
 
 	/* Per-VM pinned guest sysmem pages (O(1) hash table + O(log N) range RB-trees) */
 	struct mutex pin_lock;
