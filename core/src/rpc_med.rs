@@ -490,7 +490,7 @@ fn put_le32(buf: &mut [u8], off: usize, v: u32)
 }
 
 /// Helper: write a little-endian `u64` at `buf[off..off+8]` (panic-free).
-#[inline]
+#[inline(always)]
 fn put_le64(buf: &mut [u8], off: usize, v: u64)
     requires
         off <= usize::MAX - 8usize,
@@ -543,19 +543,24 @@ fn get_le32(buf: &[u8], off: usize) -> (v: u32)
 /// only the VM's isolated VRAM slice `[0 .. slice_size)` and carveout offsets.
 ///
 /// Proves zero out-of-bounds accesses, zero underflow on carveout subtraction,
-/// and exact patched slice bounds (`region_cnt == 1`, `[0..slice_size-1]`,
-/// `supportCompressed == 0`, `fb_length == slice_size`, `bar1/bar2/WPR` offsets).
+/// and exact patched slice bounds (a usable region, then a reserved one that
+/// holds the BAR1/BAR2 page-directory roots, `supportCompressed == 0`,
+/// `fb_length == slice_size`, `bar1/bar2/WPR` offsets).
 pub fn patch_gsp_static_info(buf: &mut [u8], slice_size: u64) -> (ok: bool)
     ensures
         final(buf)@.len() == old(buf)@.len(),
         ok == (old(buf)@.len() >= STATIC_INFO_MIN_LEN && slice_size >= STATIC_INFO_MIN_SLICE),
         ok ==> (
-            spec_le32(final(buf)@, 344) == 1u32
+            spec_le32(final(buf)@, 344) == 2u32
                 && spec_le64(final(buf)@, 352) == 0u64
-                && spec_le64(final(buf)@, 360) == slice_size - 1u64
+                && spec_le64(final(buf)@, 360) == slice_size - 0x0020_0001u64
+                && spec_le64(final(buf)@, 368) == 0u64
                 && final(buf)@[380] == 0u8
                 && final(buf)@[381] == 1u8
                 && final(buf)@[382] == 0u8
+                && spec_le64(final(buf)@, 400) == slice_size - 0x0020_0000u64
+                && spec_le64(final(buf)@, 408) == slice_size - 1u64
+                && spec_le64(final(buf)@, 416) == 0x0020_0000u64
                 && spec_le64(final(buf)@, 1224) == slice_size
                 && spec_le64(final(buf)@, 1536) == slice_size - 0x0020_0000u64
                 && spec_le64(final(buf)@, 1544) == slice_size - 0x001f_f000u64
@@ -578,15 +583,20 @@ pub fn patch_gsp_static_info(buf: &mut [u8], slice_size: u64) -> (ok: bool)
         buf[i] = 0u8;
         i += 1;
     }
-    // Single ISO-capable slice region [0 .. slice_size - 1].
-    put_le32(buf, 344, 1u32);
+    // ISO-capable region [0 .. slice_size - 2 MiB).
+    put_le32(buf, 344, 2u32);
     put_le64(buf, 344 + 8, 0u64);
-    put_le64(buf, 344 + 16, slice_size - 1u64);
+    put_le64(buf, 344 + 16, slice_size - 0x0020_0001u64);
     put_le64(buf, 344 + 24, 0u64);
     put_le32(buf, 344 + 32, 0u32);
     buf[344 + 36] = 0u8; // supportCompressed
     buf[344 + 37] = 1u8; // supportISO
     buf[344 + 38] = 0u8; // bProtected
+    // Reserved top 2 MiB. It holds bar1PdeBase and bar2PdeBase below, so the guest
+    // must not allocate it: reusing the page would wipe the root of its own BAR1.
+    put_le64(buf, 344 + 56, slice_size - 0x0020_0000u64);
+    put_le64(buf, 344 + 64, slice_size - 1u64);
+    put_le64(buf, 344 + 72, 0x0020_0000u64);
 
     // Patch fb_length (1224), bar1PdeBase (1536), bar2PdeBase (1544).
     put_le64(buf, 1224, slice_size);

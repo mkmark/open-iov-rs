@@ -2988,6 +2988,13 @@ mod tests {
         assert_eq!(ops.last_len, 1656);
         assert_eq!(rd_u64(&ops.last_rsp, 1224), Some(0x8000_0000));
         assert_eq!(rd_u64(&ops.last_rsp, 1536), Some(0x8000_0000 - 0x20_0000));
+        // The page-directory roots lie in a region the guest may not allocate from.
+        assert_eq!(rd_u32(&ops.last_rsp, 344), Some(2));
+        assert_eq!(rd_u64(&ops.last_rsp, 360), Some(0x8000_0000 - 0x20_0000 - 1));
+        assert_eq!(rd_u64(&ops.last_rsp, 368), Some(0));
+        assert_eq!(rd_u64(&ops.last_rsp, 400), Some(0x8000_0000 - 0x20_0000));
+        assert_eq!(rd_u64(&ops.last_rsp, 408), Some(0x8000_0000 - 1));
+        assert_eq!(rd_u64(&ops.last_rsp, 416), Some(0x20_0000));
 
         // 2. BUS_GET_PCI_BAR_INFO (0x20801803) clamps ReBAR 8 GiB -> guest 256 MiB.
         let mut req = [0u8; 80];
