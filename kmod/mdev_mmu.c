@@ -794,11 +794,20 @@ static int32_t mdev_vas_acquire_cb(void *ctx, uint64_t guest_pa, uint32_t is_sys
 	out_info->gcopy_valid = node->gcopy_valid ? 1u : 0u;
 	out_info->hash_valid = node->hash_valid ? 1u : 0u;
 	out_info->reserved_slot = node->reserved_slot;
-	/* With real FB the firmware's server PDE is VID_MEM: a SYS_COH PDE in the
-	 * reserved PD1 slot is our own mirror and must keep being walked. */
-	if (!mdev_is_zero_fb(m) && (level & 0x7fu) == 1u && node->reserved_slot >= 0 &&
-	    (((const u64 *)node->cpu)[node->reserved_slot] & 6ULL) == 4ULL)
-		out_info->reserved_slot = -1;
+	/* With real FB the firmware's server PDE is VID_MEM. Anything else in the
+	 * reserved PD1 or PD0 slot is our own mirror and must keep being walked. The
+	 * slot number outlives the VA space, so this also covers a directory page
+	 * that the guest has reused elsewhere. */
+	if (!mdev_is_zero_fb(m) && node->reserved_slot >= 0) {
+		const u64 *ents = (const u64 *)node->cpu;
+		u8 glvl = level & 0x7fu;
+		u32 slot = (u32)node->reserved_slot;
+
+		if ((glvl == 1u && (ents[slot] & 7ULL) != 2ULL) ||
+		    (glvl == 0u && (ents[slot * 2u] & 7ULL) != 2ULL &&
+		     (ents[slot * 2u + 1u] & 7ULL) != 2ULL))
+			out_info->reserved_slot = -1;
+	}
 	out_info->last_hash = node->last_hash;
 	return 0;
 }
@@ -1591,8 +1600,24 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		bool orig_sys = false;
 		u8 root_lvl = mdev_is_v3(m) ? 6u : 3u;
 		if (mdev_pt_reverse_dma(m, pdb_pa, root_lvl, &orig_pa, &orig_sys)) {
+			u8 fixed[8];
+
 			pdb_pa = orig_pa;
 			pdb_sys = orig_sys;
+			/* Firmware stored the mirror root in the instance block. Keep the
+			 * guest root instead: guest reads and VAS comparisons use it. */
+			pdb_lo = (u32)(orig_pa & ~0xfffULL) |
+				 (orig_sys ? target : 0u) | (pdb_lo & 0xffcu);
+			pdb_hi = (u32)(orig_pa >> 32);
+			put_unaligned_le32(pdb_lo, fixed + 0);
+			put_unaligned_le32(pdb_hi, fixed + 4);
+			spin_lock_irqsave(&m->pdb_lock, pflags);
+			if (ch->guest_pdb_valid &&
+			    memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0) {
+				memcpy(ch->guest_pdb, fixed, sizeof(fixed));
+				memcpy(snap_pdb, fixed, sizeof(fixed));
+			}
+			spin_unlock_irqrestore(&m->pdb_lock, pflags);
 		}
 	}
 
