@@ -69,6 +69,10 @@ static bool perf_boost;
 module_param(perf_boost, bool, 0444);
 MODULE_PARM_DESC(perf_boost, "Hold a discrete GPU in P0 with the PCIe link at full speed while loaded (more idle power; default 0)");
 
+static int mem_clk_offset_mhz;
+module_param(mem_clk_offset_mhz, int, 0444);
+MODULE_PARM_DESC(mem_clk_offset_mhz, "Lower the memory clock of a TU10x or GA10x GPU by this many MHz while loaded (-1000..0, default 0; NVML shows twice the number)");
+
 static bool gb10_clk_boost = true;
 module_param(gb10_clk_boost, bool, 0444);
 MODULE_PARM_DESC(gb10_clk_boost, "Boost GB20B SoC GPC/SYS/UPROC/NVD clocks & ICC bandwidth to Fmax on claim (default 1)");
@@ -1505,6 +1509,72 @@ static void vgpu_rs_perf_boost(struct vgpu_rs_dev *d, bool on)
 		rc, res, len >= 16u ? get_unaligned_le32(rsp + 12) : 0xffffffffu);
 }
 
+/* Clock offsets as NVML sets them (nvmlDeviceSetClockOffsets, driver 570.144):
+ * a header with the clock domain mask, then 48 bytes per domain with the
+ * offset in kHz. Domain 0 is graphics, domain 1 memory. */
+#define CLK_OFFSET_CTRL_GET	0x20809030u
+#define CLK_OFFSET_CTRL_SET	0x2080d031u
+#define CLK_OFFSET_PARAMS	1544u
+#define CLK_OFFSET_MEM_KHZ	0x40u
+
+static int vgpu_rs_set_mem_clk_offset(struct vgpu_rs_dev *d, int mhz)
+{
+	const size_t len = 24u + CLK_OFFSET_PARAMS;
+	static const u32 cmds[] = { CLK_OFFSET_CTRL_GET, CLK_OFFSET_CTRL_SET, CLK_OFFSET_CTRL_GET };
+	u8 *req, *rsp;
+	int i, rc = -ENOMEM;
+
+	if (mhz < -1000 || mhz > 0) {
+		pr_err("vgpu_rs: mem_clk_offset_mhz=%d is outside -1000..0\n", mhz);
+		return -EINVAL;
+	}
+	if (d->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI &&
+	    d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090) {
+		pr_err("vgpu_rs: mem_clk_offset_mhz is supported on TU10x and GA10x only\n");
+		return -EOPNOTSUPP;
+	}
+	req = kzalloc(len, GFP_KERNEL);
+	rsp = kzalloc(len, GFP_KERNEL);
+	for (i = 0; req && rsp && i < ARRAY_SIZE(cmds); i++) {
+		size_t rlen = 0;
+		u32 res = 0;
+
+		put_unaligned_le32(d->host_client, req + 0);
+		put_unaligned_le32(d->host_subdevice, req + 4);
+		put_unaligned_le32(cmds[i], req + 8);
+		put_unaligned_le32(0, req + 12);
+		put_unaligned_le32(CLK_OFFSET_PARAMS, req + 16);
+		if (i == 0) {
+			put_unaligned_le32(0xffu, req + 24);
+			put_unaligned_le32(0x3u, req + 28);
+		}
+		rc = vgpu_rs_host_raw_rpc(d, 76u, req, len, &res, rsp, len, &rlen);
+		if (rc != VGPU_OK || res || rlen != len || get_unaligned_le32(rsp + 12)) {
+			pr_err("vgpu_rs: memory clock offset: control 0x%x failed rc=%d rpc=0x%x status=0x%x len=%zu\n",
+			       cmds[i], rc, res, rlen >= 16u ? get_unaligned_le32(rsp + 12) : ~0u, rlen);
+			rc = -EIO;
+			break;
+		}
+		if (i == 0) {
+			/* Write back what the firmware returned, with a new memory offset. */
+			memcpy(req + 24, rsp + 24, CLK_OFFSET_PARAMS);
+			put_unaligned_le32((u32)(mhz * 1000), req + 24 + CLK_OFFSET_MEM_KHZ);
+		} else if (i == 2) {
+			int khz = (int)get_unaligned_le32(rsp + 24 + CLK_OFFSET_MEM_KHZ);
+
+			if (khz != mhz * 1000) {
+				pr_err("vgpu_rs: memory clock offset is %d kHz, not %d MHz\n", khz, mhz);
+				rc = -EIO;
+			} else {
+				pr_info("vgpu_rs: memory clock offset %d MHz\n", mhz);
+			}
+		}
+	}
+	kfree(req);
+	kfree(rsp);
+	return rc;
+}
+
 int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
 			      u32 h_dev, u32 h_subdev)
 {
@@ -1793,6 +1863,12 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	d->host_device = 0x00800001u;
 	d->host_subdevice = 0x20800001u;
 	vgpu_rs_read_engine_runlists(d);
+
+	if (mem_clk_offset_mhz) {
+		rc = vgpu_rs_set_mem_clk_offset(d, mem_clk_offset_mhz);
+		if (rc)
+			return rc;
+	}
 
 	if (d->chip.memory_model == VGPU_MEM_MODEL_UNIFIED_0FB) {
 		d->fb_bytes = 0;
