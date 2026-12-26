@@ -715,9 +715,10 @@ int32_t vgpu_r620_reply(uint32_t function, const uint8_t *guest, size_t guest_le
                         const uint8_t *fw, size_t fw_len,
                         uint8_t *out, size_t cap, size_t *out_len);
 /* Firmware events: owning VM (0 = none) and rewriting for that guest */
-uint32_t vgpu_event_vm(uint32_t function, const uint8_t *payload, size_t len, uint32_t *client);
+uint32_t vgpu_event_vm(uint32_t function, const uint8_t *payload, size_t len,
+                       uint32_t vm_channels, uint32_t *client);
 int32_t vgpu_event_translate(uint32_t function, const uint8_t *payload, size_t len,
-                             uint32_t client, uint32_t r620,
+                             uint32_t client, uint32_t r620, uint32_t vm_channels,
                              uint8_t *out, size_t cap, size_t *out_len);
 int32_t vgpu_r620_encode_rpc(uint32_t function, uint32_t rpc_result, uint32_t rpc_seq,
                              const uint8_t *payload, size_t len,

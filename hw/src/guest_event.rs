@@ -8,10 +8,8 @@ use crate::rpc_codec::{EV_POST_EVENT, EV_RC_TRIGGERED};
 
 /// `hClient` of host clients made for VM `n` is `HOST_CLIENT_BASE + (n << 16) + k`.
 const HOST_CLIENT_BASE: u32 = 0xc1a0_0000;
-/// Channel numbers of each VM.
-const CHIDS_PER_VM: u32 = 128;
 /// Most VMs on one GPU.
-const MAX_VMS: u32 = 24;
+const MAX_VMS: u32 = 32;
 
 /// `rpc_post_event_v17_00` up to `eventData`.
 const POST_EVENT_LEN: usize = 29;
@@ -81,9 +79,9 @@ fn wr_u32(b: &mut [u8], off: usize, v: u32) -> Option<()> {
 }
 
 /// VM that the event `function` belongs to; `None` for events of the host or
-/// that guests do not get.
+/// that guests do not get. Each VM has `vm_channels` channel numbers.
 #[must_use]
-pub fn event_vm(function: u32, payload: &[u8]) -> Option<u32> {
+pub fn event_vm(function: u32, payload: &[u8], vm_channels: u32) -> Option<u32> {
     let vm = match function {
         EV_POST_EVENT if payload.len() >= POST_EVENT_LEN => {
             let vm = rd_u32(payload, 0)?.checked_sub(HOST_CLIENT_BASE)? >> 16;
@@ -93,7 +91,7 @@ pub fn event_vm(function: u32, payload: &[u8]) -> Option<u32> {
             vm
         }
         EV_RC_TRIGGERED if payload.len() >= RC_LEN_570 => {
-            (rd_u32(payload, 4)? / CHIDS_PER_VM).checked_add(1)?
+            rd_u32(payload, 4)?.checked_div(vm_channels)?.checked_add(1)?
         }
         _ => return None,
     };
@@ -128,9 +126,10 @@ pub fn translate_event(
     payload: &[u8],
     client: u32,
     r620: bool,
+    vm_channels: u32,
     out: &mut [u8],
 ) -> Option<usize> {
-    let vm = event_vm(function, payload)?;
+    let vm = event_vm(function, payload, vm_channels)?;
     if function == EV_POST_EVENT {
         let out = out.get_mut(..payload.len())?;
         out.copy_from_slice(payload);
@@ -148,7 +147,7 @@ pub fn translate_event(
     out.fill(0);
     out.get_mut(..RC_COMMON)?
         .copy_from_slice(payload.get(..RC_COMMON)?);
-    wr_u32(out, 4, rd_u32(payload, 4)? % CHIDS_PER_VM)?;
+    wr_u32(out, 4, rd_u32(payload, 4)?.checked_rem(vm_channels)?)?;
     // R620: rcChannelInfoType 0, the channel is named by its number.
     Some(len)
 }
@@ -165,14 +164,14 @@ mod tests {
         wr_u32(&mut ev, 4, 0xff0e_0001).unwrap();
         wr_u32(&mut ev, 8, 0x21).unwrap();
         ev[32] = 7;
-        assert_eq!(event_vm(EV_POST_EVENT, &ev), Some(1));
+        assert_eq!(event_vm(EV_POST_EVENT, &ev, 128), Some(1));
         assert_eq!(event_client(EV_POST_EVENT, &ev), Some(0xc1a1_0002));
         let mut out = [0u8; 64];
-        let n = translate_event(EV_POST_EVENT, &ev, 0xc1d0_0002, true, &mut out).unwrap();
+        let n = translate_event(EV_POST_EVENT, &ev, 0xc1d0_0002, true, 128, &mut out).unwrap();
         assert_eq!(n, 33);
         assert_eq!(rd_u32(&out, 0), Some(0xc1d0_0002));
         assert_eq!(out[4..33], ev[4..33]);
-        assert!(translate_event(EV_POST_EVENT, &ev, 1, true, &mut out[..32]).is_none());
+        assert!(translate_event(EV_POST_EVENT, &ev, 1, true, 128, &mut out[..32]).is_none());
     }
 
     #[test]
@@ -187,18 +186,18 @@ mod tests {
             let mut out = [0u8; 64];
             // The sender gets its own pointer back.
             wr_u32(&mut ev, 0, 0xc1a1_0002).unwrap();
-            assert_eq!(event_vm(EV_POST_EVENT, &ev), Some(1));
-            assert_eq!(translate_event(EV_POST_EVENT, &ev, 7, true, &mut out), Some(40));
+            assert_eq!(event_vm(EV_POST_EVENT, &ev, 128), Some(1));
+            assert_eq!(translate_event(EV_POST_EVENT, &ev, 7, true, 128, &mut out), Some(40));
             assert_eq!(rd_u64(&out, 29), Some(ptr));
             // Another VM gets nothing.
             wr_u32(&mut ev, 0, 0xc1a3_0002).unwrap();
-            assert_eq!(event_vm(EV_POST_EVENT, &ev), None);
-            assert!(translate_event(EV_POST_EVENT, &ev, 7, true, &mut out).is_none());
+            assert_eq!(event_vm(EV_POST_EVENT, &ev, 128), None);
+            assert!(translate_event(EV_POST_EVENT, &ev, 7, true, 128, &mut out).is_none());
             // Neither does anyone get a pointer without a tag or a cut one.
             wr_u32(&mut ev, 0, 0xc1a1_0002).unwrap();
-            assert_eq!(event_vm(EV_POST_EVENT, &ev[..36]), None);
+            assert_eq!(event_vm(EV_POST_EVENT, &ev[..36], 128), None);
             ev[29..37].copy_from_slice(&ptr.to_le_bytes());
-            assert_eq!(event_vm(EV_POST_EVENT, &ev), None);
+            assert_eq!(event_vm(EV_POST_EVENT, &ev, 128), None);
         }
         assert_eq!(tag_event_ptr(1, 0), Some(0));
         assert_eq!(tag_event_ptr(0, 0x1000), None);
@@ -209,14 +208,14 @@ mod tests {
     #[test]
     fn events_of_the_host_stay_there() {
         let mut ev = [0u8; 48];
-        for client in [0xc1d0_0001, 0xc1a0_0001, 0xc1b9_0001, 0] {
+        for client in [0xc1d0_0001, 0xc1a0_0001, 0xc1c1_0001, 0] {
             wr_u32(&mut ev, 0, client).unwrap();
-            assert_eq!(event_vm(EV_POST_EVENT, &ev), None, "{client:x}");
+            assert_eq!(event_vm(EV_POST_EVENT, &ev, 128), None, "{client:x}");
         }
-        assert_eq!(event_vm(EV_POST_EVENT, &ev[..28]), None);
-        assert_eq!(event_vm(0x1020, &ev), None);
-        wr_u32(&mut ev, 4, 24 * 128).unwrap();
-        assert_eq!(event_vm(EV_RC_TRIGGERED, &ev), None);
+        assert_eq!(event_vm(EV_POST_EVENT, &ev[..28], 128), None);
+        assert_eq!(event_vm(0x1020, &ev, 128), None);
+        wr_u32(&mut ev, 4, 32 * 128).unwrap();
+        assert_eq!(event_vm(EV_RC_TRIGGERED, &ev, 128), None);
     }
 
     #[test]
@@ -227,10 +226,12 @@ mod tests {
         }
         wr_u32(&mut ev, 4, 2 * 128 + 0x12).unwrap();
         wr_u32(&mut ev, 44, 12).unwrap(); // rcJournalBufferSize
-        assert_eq!(event_vm(EV_RC_TRIGGERED, &ev), Some(3));
+        assert_eq!(event_vm(EV_RC_TRIGGERED, &ev, 128), Some(3));
+        assert_eq!(event_vm(EV_RC_TRIGGERED, &ev, 64), Some(5));
+        assert_eq!(event_vm(EV_RC_TRIGGERED, &ev, 0), None);
         for (r620, len) in [(true, 68), (false, 48)] {
             let mut out = [0xffu8; 80];
-            assert_eq!(translate_event(EV_RC_TRIGGERED, &ev, 0, r620, &mut out), Some(len));
+            assert_eq!(translate_event(EV_RC_TRIGGERED, &ev, 0, r620, 128, &mut out), Some(len));
             assert_eq!(rd_u32(&out, 4), Some(0x12));
             assert_eq!(out[8..41], ev[8..41]);
             assert!(out[41..len].iter().all(|b| *b == 0));

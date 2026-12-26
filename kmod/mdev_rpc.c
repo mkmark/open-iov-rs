@@ -3691,7 +3691,7 @@ void mdev_queue_gsp_event(struct vgpu_rs_dev *d, u32 fn, const u8 *payload, size
 	struct vgpu_rs_mdev *m;
 	unsigned long flags;
 	u32 client = 0u;
-	u32 vm = vgpu_event_vm(fn, payload, len, &client);
+	u32 vm = vgpu_event_vm(fn, payload, len, d->vm_channels, &client);
 
 	if (!vm || vm >= ARRAY_SIZE(g_active_mdevs))
 		return;
@@ -3752,7 +3752,8 @@ static void mdev_flush_gsp_events(struct vgpu_rs_mdev *m, bool send)
 		if (send && rc == VGPU_OK)
 			out = kmalloc(cap, GFP_KERNEL);
 		if (out && vgpu_event_translate(ev->fn, ev->data, ev->len, client,
-						m->q_r620 ? 1u : 0u, out, cap, &len) == VGPU_OK) {
+						m->q_r620 ? 1u : 0u, m->parent->vm_channels,
+						out, cap, &len) == VGPU_OK) {
 			if (m->q_r620)
 				(void)r620_send(m, ev->fn, 0u, 0u, out, len);
 			else

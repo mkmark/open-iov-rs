@@ -265,6 +265,7 @@ pub unsafe extern "C" fn vgpu_event_vm(
     function: u32,
     payload: *const u8,
     len: usize,
+    vm_channels: u32,
     client: *mut u32,
 ) -> u32 {
     // SAFETY: the caller guarantees `payload`.
@@ -276,7 +277,7 @@ pub unsafe extern "C" fn vgpu_event_vm(
     }
     // SAFETY: checked above; the caller guarantees it is writable.
     unsafe { client.write(event_client(function, payload).unwrap_or(0)) };
-    event_vm(function, payload).unwrap_or(0)
+    event_vm(function, payload, vm_channels).unwrap_or(0)
 }
 
 /// Rewrites a firmware event for its guest, see [`translate_event`].
@@ -291,6 +292,7 @@ pub unsafe extern "C" fn vgpu_event_translate(
     len: usize,
     client: u32,
     r620: u32,
+    vm_channels: u32,
     out: *mut u8,
     cap: usize,
     out_len: *mut usize,
@@ -302,7 +304,7 @@ pub unsafe extern "C" fn vgpu_event_translate(
     let (Some(payload), Some(out)) = (payload, out) else {
         return VGPU_ERR_INVAL;
     };
-    let Some(n) = translate_event(function, payload, client, r620 != 0, out) else {
+    let Some(n) = translate_event(function, payload, client, r620 != 0, vm_channels, out) else {
         return VGPU_ERR_BUF_TOO_SMALL;
     };
     // SAFETY: the caller guarantees `out_len`.
