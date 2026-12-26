@@ -400,10 +400,10 @@ cmd_load() {
 
     if [[ -f "${KO_FILE}" ]]; then
         info "Loading ${KO_FILE} (bdf=${bdf} hazard_ack=1 boot_gsp=1)..."
-        insmod "${KO_FILE}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1
+        insmod "${KO_FILE}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1 ${VGPU_RS_EXTRA:-}
     else
         info "Loading installed module ${MOD_NAME} via modprobe (bdf=${bdf} hazard_ack=1 boot_gsp=1)..."
-        modprobe "${MOD_NAME}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1
+        modprobe "${MOD_NAME}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1 ${VGPU_RS_EXTRA:-}
     fi
 
     # Verify mdev_supported_types appear.
