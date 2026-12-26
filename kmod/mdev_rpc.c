@@ -1646,6 +1646,7 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			void *host_inst_cpu = NULL;
 			size_t host_inst_sz = 0;
 			u64 host_ramfc_dma = 0;
+			struct vgpu_gpfifo_journal *jr;
 
 			if (info->host_inst_dma)
 				host_inst_cpu = mdev_find_contig_cpu_by_dma(m, info->host_inst_dma,
@@ -1657,10 +1658,13 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 				}
 			}
 
+			jr = ch->jr;
+			mdev_ce_journal_keep(jr, 0u);
 			spin_lock_irqsave(&m->pdb_lock, pflags);
 			prev_submit = ch->submit;
 			memset(ch, 0, sizeof(*ch));
 			ch->submit = prev_submit;
+			ch->jr = jr;
 			(void)vgpu_chan_submit_begin_prepare(&ch->submit, ++m->chan_inc_gen);
 			ch->is_phys_ce = (info->is_shadowed != 0u);
 			ch->is_shadowed = (info->is_shadowed != 0u);

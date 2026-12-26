@@ -1610,6 +1610,15 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	m->bar1_4k_map = NULL;
 	kvfree(m->bar1_new_4k_map);
 	m->bar1_new_4k_map = NULL;
+	{
+		u32 ji;
+
+		for (ji = 0; ji < ARRAY_SIZE(m->chans); ji++) {
+			mdev_ce_journal_keep(m->chans[ji].jr, 0u);
+			kvfree(m->chans[ji].jr);
+			m->chans[ji].jr = NULL;
+		}
+	}
 	m->ce_orig_scratch = NULL;
 	m->ce_orig_scratch_dw = 0;
 	kvfree(m->rpc_req_buf);

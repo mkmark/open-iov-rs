@@ -1279,6 +1279,110 @@ static bool mdev_ce_ring_unchanged(struct vgpu_rs_mdev *m, struct vgpu_guest_cha
 	return true;
 }
 
+/* Windows may ring a doorbell while entries below GP_PUT still hold zeros or a submission
+ * of the last lap. Those parse, so the scan passes, and Windows writes the real entries
+ * after it. The parser state is then that of the old ones, and the next pushbuffer may
+ * start in the middle of a method for the scanner. So keep each batch until the GPU has
+ * fetched it, and scan again from the first one that is not what the scan read. */
+void mdev_ce_journal_keep(struct vgpu_gpfifo_journal *j, u32 cnt)
+{
+	while (j && j->cnt > cnt) {
+		kvfree(j->b[--j->cnt].e);
+		j->b[j->cnt].e = NULL;
+	}
+}
+
+static void mdev_ce_journal_drop_oldest(struct vgpu_gpfifo_journal *j)
+{
+	kvfree(j->b[0].e);
+	j->cnt--;
+	memmove(&j->b[0], &j->b[1], j->cnt * sizeof(j->b[0]));
+	j->b[j->cnt].e = NULL;
+}
+
+/* The batch to scan again from, or NULL. `gp_get` was read before this. Forgets the
+ * batches that the GPU has fetched. A pushbuffer that the GPU has passed may already hold
+ * the next submission, so what changed is read again only from `gp_get` on. For the part
+ * before it only the parser position is unknown, and a submission that the GPU ran to
+ * its end leaves no method open: the skip count starts at zero again. */
+static noinline_for_stack struct vgpu_gpfifo_batch *
+mdev_ce_journal_check(struct vgpu_rs_mdev *m,
+						       struct vgpu_guest_chan *ch,
+						       u32 gp_put, u32 gp_get, u32 entries)
+{
+	struct vgpu_gpfifo_journal *j = ch->jr;
+	u32 i;
+
+	if (!j || !j->cnt)
+		return NULL;
+	i = j->cnt - 1u;
+	if (ch->is_phys_ce || (j->b[i].start + j->b[i].n) % entries != ch->last_gp_put) {
+		mdev_ce_journal_keep(j, 0u);
+		return NULL;
+	}
+	/* The new entries may have overwritten batches of the last lap. */
+	while (j->cnt && (ch->last_gp_put + entries - j->b[0].start) % entries +
+			 (gp_put + entries - ch->last_gp_put) % entries >= entries)
+		mdev_ce_journal_drop_oldest(j);
+	while (j->cnt) {
+		struct vgpu_gpfifo_batch *b = &j->b[0];
+		u32 got = gp_get < entries ? (gp_get + entries - b->start) % entries : 0u;
+		bool same = mdev_ce_ring_unchanged(m, ch, b->e, b->start, b->n, entries);
+
+		if (got > (gp_put + entries - b->start) % entries)
+			got = 0u; /* before this batch */
+		if (got >= b->n) {
+			mdev_ce_journal_drop_oldest(j);
+			if (same)
+				continue;
+			if (!j->cnt) {
+				ch->carry_non_ce_skip = 0u;
+			} else if (j->b[0].regs.carry_non_ce_skip) {
+				j->b[0].regs.carry_non_ce_skip = 0u;
+				return &j->b[0];
+			}
+			continue;
+		}
+		if (!same) {
+			if (got) {
+				memmove(b->e, b->e + got * 2u, (size_t)(b->n - got) * 8u);
+				b->start = gp_get;
+				b->n -= got;
+				b->regs.carry_non_ce_skip = 0u;
+			}
+			return b;
+		}
+		break;
+	}
+	for (i = 1; i < j->cnt; i++)
+		if (!mdev_ce_ring_unchanged(m, ch, j->b[i].e, j->b[i].start, j->b[i].n, entries))
+			return &j->b[i];
+	return NULL;
+}
+
+/* Keep `e`, which this takes over, as the batch from `start` to the new last_gp_put. */
+static noinline_for_stack void mdev_ce_journal_add(struct vgpu_guest_chan *ch, u32 *e, u32 start, u32 n,
+				u64 pb_ext_base, const struct vgpu_ce_chan_regs *regs)
+{
+	struct vgpu_gpfifo_journal *j = ch->jr;
+	struct vgpu_gpfifo_batch *b;
+
+	if (!j && !ch->is_phys_ce)
+		j = ch->jr = kvzalloc(sizeof(*j), GFP_KERNEL);
+	if (!j || ch->is_phys_ce || !n) {
+		kvfree(e);
+		return;
+	}
+	if (j->cnt == VGPU_GPJ_BATCHES)
+		mdev_ce_journal_drop_oldest(j);
+	b = &j->b[j->cnt++];
+	b->e = e;
+	b->start = start;
+	b->n = n;
+	b->pb_ext_base = pb_ext_base;
+	b->regs = *regs;
+}
+
 bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				     bool *out_touched_pt, bool *out_did_phys,
 				     bool *out_pre_copied, bool *out_unapplied_pt,
@@ -1295,7 +1399,8 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	LIST_HEAD(staged_pres);
 	struct vgpu_ce_staged_pb *spb;
 	bool ok_all = true;
-	u32 *seen = NULL, n_new = 0u, n_seen, rescans = 0u;
+	u32 *seen = NULL, n_new = 0u, n_seen, rescans = 0u, start, gp_get = ~0u;
+	struct vgpu_gpfifo_batch *again;
 
 	if (out_touched_pt)
 		*out_touched_pt = false;
@@ -1332,27 +1437,53 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		return false;
 	}
 
-	if (gp_put != ch->last_gp_put) {
+	if (gp_put != ch->last_gp_put || (ch->jr && ch->jr->cnt)) {
 		u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
-		u32 gp_get = 0;
 
-		/* Windows takes back entries that the GPU has not fetched by lowering
-		 * GP_PUT. Nothing is new then; a scan would run once around the ring. */
-		if (!mdev_guest_mem_rw(m, uaddr + 0x88u, ch->userd_is_sys, &gp_get, 4, false) &&
-		    gp_get < entries &&
-		    (gp_put + entries - gp_get) % entries <
-		    (ch->last_gp_put + entries - gp_get) % entries &&
-		    (gp_put + entries - ch->last_gp_put) % entries > entries / 2u) {
+		if (mdev_guest_mem_rw(m, uaddr + 0x88u, ch->userd_is_sys, &gp_get, 4, false))
+			gp_get = ~0u;
+	}
+	/* Windows takes back entries that the GPU has not fetched by lowering
+	 * GP_PUT. Nothing is new then; a scan would run once around the ring. */
+	if (gp_put != ch->last_gp_put && gp_get < entries &&
+	    (gp_put + entries - gp_get) % entries <
+	    (ch->last_gp_put + entries - gp_get) % entries &&
+	    (gp_put + entries - ch->last_gp_put) % entries > entries / 2u) {
+		struct vgpu_gpfifo_journal *j = ch->jr;
+		u32 i = j ? j->cnt : 0u;
+
+		if (i && !ch->is_phys_ce &&
+		    (j->b[i - 1u].start + j->b[i - 1u].n) % entries == ch->last_gp_put)
+			while (i && (gp_put + entries - j->b[i - 1u].start) % entries >= j->b[i - 1u].n)
+				i--;
+		else
+			i = 0u;
+		if (i) { /* Within a batch: the parser state goes back too. */
+			ch->last_gp_put = j->b[i - 1u].start;
+			ch->gp_pb_ext_base = j->b[i - 1u].pb_ext_base;
+			mdev_ce_restore_regs(ch, &j->b[i - 1u].regs);
+			mdev_ce_journal_keep(j, i - 1u);
+		} else {
+			mdev_ce_journal_keep(j, 0u);
 			ch->last_gp_put = gp_put;
-			return true;
 		}
+		if (ch->last_gp_put == gp_put)
+			return true;
 	}
 
 	/* Windows rings the doorbell for a run of padding entries and lets the entries behind
 	 * them be filled in while the GPU works through the padding. Until then they hold
 	 * zeros or a submission of the last lap, whose pushbuffers may be reused. So keep
 	 * what was read, and scan again if the ring is different afterwards. */
-	n_new = (gp_put + entries - ch->last_gp_put) % entries;
+	start = ch->last_gp_put;
+	n_new = (gp_put + entries - start) % entries;
+	again = mdev_ce_journal_check(m, ch, gp_put, gp_get, entries);
+	if (again) {
+		start = again->start;
+		n_new = (gp_put + entries - start) % entries;
+		pr_info_ratelimited("vgpu_rs[vm%u]: tok=0x%x entries were filled in after their scan, %u scanned again\n",
+				    m->vm_id, ch->work_token, n_new);
+	}
 	if (n_new) {
 		seen = kvmalloc_array(n_new, 2u * sizeof(u32), GFP_KERNEL);
 		if (!seen)
@@ -1360,7 +1491,10 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	}
 rescan:
 	n_seen = 0u;
-	mdev_ce_load_init_regs(ch, &init_regs, true);
+	if (again)
+		init_regs = again->regs;
+	else
+		mdev_ce_load_init_regs(ch, &init_regs, true);
 
 	inst_cnt = mdev_snapshot_inst_bases(m, m->ce_inst_snap, ARRAY_SIZE(m->ce_inst_snap));
 	if (vgpu_ce_batch_init_v1(m->ce_batch_state, &init_regs,
@@ -1387,9 +1521,10 @@ rescan:
 	scan_ops.stage_precopy_fill = mdev_ce_stage_fill_cb;
 
 	lockdep_assert_held(&m->chan_lock);
-	cur = ch->last_gp_put;
+	cur = start;
 	{
-		u64 batch_pb_ext_base = ch->gp_pb_ext_base;
+		u64 init_pb_ext_base = again ? again->pb_ext_base : ch->gp_pb_ext_base;
+		u64 batch_pb_ext_base = init_pb_ext_base;
 		u32 gpe_pos = 0u, gpe_cnt = 0u;
 		u64 memo_va = 0ULL;
 		u32 memo_dw = 0u;
@@ -1552,7 +1687,7 @@ rescan:
 				      m->ce_batch_dirty_pages, ARRAY_SIZE(m->ce_batch_dirty_pages),
 				      m->ce_batch_miss_vas, ARRAY_SIZE(m->ce_batch_miss_vas));
 	if (n_seen && rescans < VGPU_CE_RING_RESCANS &&
-	    !mdev_ce_ring_unchanged(m, ch, seen, ch->last_gp_put, n_seen, entries)) {
+	    !mdev_ce_ring_unchanged(m, ch, seen, start, n_seen, entries)) {
 		mdev_free_staged_pbs(&staged_pbs);
 		mdev_free_staged_pres(&staged_pres);
 		rescans++;
@@ -1560,8 +1695,6 @@ rescan:
 		ok_all = true;
 		goto rescan;
 	}
-	kvfree(seen);
-	seen = NULL;
 	/* Not filled in yet? The caller waits without chan_lock and comes back. Nothing is
 	 * rung meanwhile, so this is safe for every reason. */
 	if (!ok_all && retry_sem && !retry_sem->ring_last) {
@@ -1569,11 +1702,14 @@ rescan:
 		retry_sem->ring = true;
 		mdev_free_staged_pbs(&staged_pbs);
 		mdev_free_staged_pres(&staged_pres);
+		kvfree(seen);
 		return true;
 	}
 	if (!ok_all && sum.fail_reason != 0u) {
-		pr_warn_ratelimited("vgpu_rs[vm%u]: CE Rust guard fail reason=%u w0=0x%llx w1=0x%llx\n",
-				    m->vm_id, sum.fail_reason, sum.fail_word0, sum.fail_word1);
+		pr_warn_ratelimited("vgpu_rs[vm%u]: CE Rust guard fail reason=%u w0=0x%llx w1=0x%llx tok=0x%x from=%u put=%u get=%u carry=%u batches=%u\n",
+				    m->vm_id, sum.fail_reason, sum.fail_word0, sum.fail_word1,
+				    ch->work_token, start, gp_put, gp_get, init_regs.carry_non_ce_skip,
+				    ch->jr ? ch->jr->cnt : 0u);
 		mdev_ce_guard_fail_chan(m, ch);
 	}
 
@@ -1597,6 +1733,7 @@ rescan:
 				retry_sem->miss_vas[mi] = m->ce_batch_miss_vas[mi];
 			mdev_free_staged_pbs(&staged_pbs);
 			mdev_free_staged_pres(&staged_pres);
+			kvfree(seen);
 			return true;
 		}
 	}
@@ -1609,6 +1746,7 @@ rescan:
 	if (!ok_all) {
 		mdev_free_staged_pbs(&staged_pbs);
 		mdev_free_staged_pres(&staged_pres);
+		kvfree(seen);
 		return false;
 	}
 	if (!list_empty(&staged_pres)) {
@@ -1625,8 +1763,14 @@ rescan:
 	if (out_staged_pbs) {
 		list_splice_tail_init(&staged_pbs, out_staged_pbs);
 	} else if (!mdev_commit_staged_pbs(m, ch, &staged_pbs)) {
+		kvfree(seen);
 		return false;
 	}
+
+	if (again)
+		mdev_ce_journal_keep(ch->jr, (u32)(again - ch->jr->b));
+	mdev_ce_journal_add(ch, seen, start, n_seen, init_pb_ext_base, &init_regs);
+	seen = NULL;
 
 	/* Commit persistent channel CE register state + dirty page tracking. */
 	ch->ce_subch_mask = sum.regs.subch_mask;

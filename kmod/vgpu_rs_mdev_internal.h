@@ -213,6 +213,20 @@ struct vgpu_db_slot {
 	u64 late_last;  /* and the last one */
 };
 
+/* GPFIFO entries that passed a scan and that the GPU may not have fetched yet, with the
+ * parser state before each batch: Windows may still fill them in (mdev_ce_journal_check). */
+#define VGPU_GPJ_BATCHES 16u
+struct vgpu_gpfifo_batch {
+	u32 *e;
+	u32 start, n;
+	u64 pb_ext_base;
+	struct vgpu_ce_chan_regs regs;
+};
+struct vgpu_gpfifo_journal {
+	u32 cnt; /* oldest first, contiguous, the last one ends at last_gp_put */
+	struct vgpu_gpfifo_batch b[VGPU_GPJ_BATCHES];
+};
+
 struct vgpu_rs_mdev {
 	struct vfio_device vdev;
 	struct mdev_device *mdev;
@@ -444,6 +458,7 @@ struct vgpu_rs_mdev {
 		bool userd_is_sys;
 		u32 last_gp_put;
 		u32 carry_non_ce_skip;
+		struct vgpu_gpfifo_journal *jr; /* chan_lock; outlives the channel in this slot */
 		u32 ce_src_pm;
 		u32 ce_dst_pm;
 		u32 ce_in_hi;
@@ -935,6 +950,7 @@ void mdev_free_staged_pbs(struct list_head *pbs);
 bool mdev_commit_staged_pbs(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				   struct list_head *pbs);
 void mdev_bar1_map_clear(struct vgpu_rs_mdev *m);
+void mdev_ce_journal_keep(struct vgpu_gpfifo_journal *j, u32 cnt);
 void mdev_ce_load_init_regs(const struct vgpu_guest_chan *ch,
 			    struct vgpu_ce_chan_regs *init_regs,
 			    bool carry_skip);
