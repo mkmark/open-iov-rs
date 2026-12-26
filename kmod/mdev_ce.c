@@ -1401,6 +1401,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	bool ok_all = true;
 	u32 *seen = NULL, n_new = 0u, n_seen, rescans = 0u, start, gp_get = ~0u;
 	struct vgpu_gpfifo_batch *again;
+	bool drop_carry = false;
 
 	if (out_touched_pt)
 		*out_touched_pt = false;
@@ -1495,7 +1496,7 @@ rescan:
 	if (again)
 		init_regs = again->regs;
 	else
-		mdev_ce_load_init_regs(ch, &init_regs, true);
+		mdev_ce_load_init_regs(ch, &init_regs, !drop_carry);
 
 	inst_cnt = mdev_snapshot_inst_bases(m, m->ce_inst_snap, ARRAY_SIZE(m->ce_inst_snap));
 	if (vgpu_ce_batch_init_v1(m->ce_batch_state, &init_regs,
@@ -1700,6 +1701,23 @@ rescan:
 		ok_all = true;
 		goto rescan;
 	}
+	/* The journal sees a changed entry, but not a changed pushbuffer behind an entry that
+	 * stayed the same. The skip count of such a batch is that of the old contents. Once
+	 * the GPU has fetched all entries before `start`, no method is open there (see
+	 * mdev_ce_journal_check), so try without it before failing. */
+	if (!ok_all && !drop_carry && !again && !ch->is_phys_ce &&
+	    init_regs.carry_non_ce_skip && gp_get < entries &&
+	    (gp_get + entries - start) % entries <= n_new) {
+		pr_info_ratelimited("vgpu_rs[vm%u]: tok=0x%x scan failed with skip count %u, from=%u get=%u put=%u, trying 0\n",
+				    m->vm_id, ch->work_token, init_regs.carry_non_ce_skip,
+				    start, gp_get, gp_put);
+		mdev_free_staged_pbs(&staged_pbs);
+		mdev_free_staged_pres(&staged_pres);
+		drop_carry = true;
+		steps = 0u;
+		ok_all = true;
+		goto rescan;
+	}
 	/* Not filled in yet? The caller waits without chan_lock and comes back. Nothing is
 	 * rung meanwhile, so this is safe for every reason. */
 	if (!ok_all && retry_sem && !retry_sem->ring_last) {
@@ -1711,9 +1729,10 @@ rescan:
 		return true;
 	}
 	if (!ok_all && sum.fail_reason != 0u) {
-		pr_warn_ratelimited("vgpu_rs[vm%u]: CE Rust guard fail reason=%u w0=0x%llx w1=0x%llx tok=0x%x from=%u put=%u get=%u carry=%u batches=%u\n",
+		pr_warn_ratelimited("vgpu_rs[vm%u]: CE Rust guard fail reason=%u w0=0x%llx w1=0x%llx tok=0x%x from=%u at=%u put=%u get=%u carry=%u batches=%u\n",
 				    m->vm_id, sum.fail_reason, sum.fail_word0, sum.fail_word1,
-				    ch->work_token, start, gp_put, gp_get, init_regs.carry_non_ce_skip,
+				    ch->work_token, start, (start + steps) % entries, gp_put, gp_get,
+				    init_regs.carry_non_ce_skip,
 				    ch->jr ? ch->jr->cnt : 0u);
 		mdev_ce_guard_fail_chan(m, ch);
 	}
