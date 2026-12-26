@@ -174,6 +174,9 @@ struct vgpu_rs_dev {
 
 	/* M4/M6 host RM client, Verus-verified FbHeap/HandleMap/TokenMap & locks */
 	struct mutex rpc_lock;
+	spinlock_t preempt_lock;
+	u32 preempt_vm;		/* preempt_lock: VM with an open preempt request, 0: none */
+	u64 preempt_ns;		/* preempt_lock: when it was sent */
 	struct mutex heap_lock;
 	struct mutex mmu_inv_lock;
 	spinlock_t pramin_lock;

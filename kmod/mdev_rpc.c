@@ -7,6 +7,68 @@
 
 static void mdev_golden_reset_unlocked(struct vgpu_rs_dev *d, bool force_hw_stopped);
 static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh);
+static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d);
+
+#define NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS 0x2080110bu
+#define NV2080_NOTIFIERS_RUNLIST_PREEMPT_COMPLETE 139u
+/* A preempt request whose completion event does not come by then is given up. Less than
+ * the 2 s after which Windows resets an engine. */
+#define VGPU_PREEMPT_MAX_NS (1000ull * NSEC_PER_MSEC)
+
+/* Firmware preempts one runlist at a time. It answers a second request with BUSY_RETRY
+ * until it has sent the completion event of the first, a few ms later. A driver that
+ * owns the GPU never has two open, so Windows takes that for a hung engine and resets it,
+ * and the refused channels stay disabled even if the request is repeated. So a VM's
+ * request waits here until that of another VM is complete. */
+static bool mdev_is_preempt_request(u32 fn_num, const u8 *tx, size_t tx_len)
+{
+	/* bDisable, not bOnlyDisableScheduling, and an event: else it is synchronous. */
+	return fn_num == RPC_FN_GSP_RM_CONTROL && tx_len >= 24u + 24u &&
+	       get_unaligned_le32(tx + 8u) == NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS &&
+	       tx[24] && !tx[24 + 8] && get_unaligned_le64(tx + 24u + 16u);
+}
+
+static bool mdev_preempt_try_claim(struct vgpu_rs_dev *d, u32 vm)
+{
+	unsigned long flags;
+	bool ok;
+
+	spin_lock_irqsave(&d->preempt_lock, flags);
+	ok = !d->preempt_vm || d->preempt_vm == vm ||
+	     ktime_get_ns() - d->preempt_ns > VGPU_PREEMPT_MAX_NS;
+	if (ok) {
+		d->preempt_vm = vm;
+		d->preempt_ns = ktime_get_ns();
+	}
+	spin_unlock_irqrestore(&d->preempt_lock, flags);
+	return ok;
+}
+
+static void mdev_preempt_done(struct vgpu_rs_dev *d, u32 vm)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->preempt_lock, flags);
+	if (d->preempt_vm == vm)
+		d->preempt_vm = 0u;
+	spin_unlock_irqrestore(&d->preempt_lock, flags);
+}
+
+static void mdev_preempt_claim(struct vgpu_rs_mdev *m)
+{
+	u64 t0 = ktime_get_ns();
+
+	if (mdev_preempt_try_claim(m->parent, m->vm_id))
+		return;
+	do {
+		usleep_range(50, 100);
+		/* This is the GSP thread: keep up its other work meanwhile. */
+		vgpu_rs_host_poll_events(m->parent);
+		mdev_poll_phys_nonstall_irqs(m->parent);
+	} while (!mdev_preempt_try_claim(m->parent, m->vm_id));
+	pr_info_ratelimited("vgpu_rs[vm%u]: preempt request waited %llu us for that of another VM\n",
+			    m->vm_id, (ktime_get_ns() - t0) / NSEC_PER_USEC);
+}
 
 DEFINE_MUTEX(g_singleton_lock);
 struct vgpu_singleton_slot g_sgl_0afe;
@@ -1069,6 +1131,7 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 	struct vgpu_rs_mdev *m = vctx;
 	u32 res = 0;
 	size_t rlen = 0;
+	bool preempt;
 	int rc;
 
 	if (fn_num == RPC_FN_GSP_RM_CONTROL) {
@@ -1121,7 +1184,12 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 		}
 		mutex_unlock(&m->pin_lock);
 	}
+	preempt = !mdev_is_zero_fb(m) && mdev_is_preempt_request(fn_num, tx, tx_len);
+	if (preempt)
+		mdev_preempt_claim(m);
 	rc = vgpu_rs_host_raw_rpc(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen);
+	if (preempt && (rc != VGPU_OK || res || rlen < 16u || get_unaligned_le32(rsp + 12u)))
+		mdev_preempt_done(m->parent, m->vm_id);
 	if (rc != VGPU_OK) {
 		if (fn_num == RPC_FN_GSP_RM_ALLOC || fn_num == RPC_FN_ALLOC_MEMORY) {
 			mutex_lock(&m->pin_lock);
@@ -3626,6 +3694,10 @@ void mdev_queue_gsp_event(struct vgpu_rs_dev *d, u32 fn, const u8 *payload, size
 
 	if (!vm || vm >= ARRAY_SIZE(g_active_mdevs))
 		return;
+	/* The other VMs' copies of this event have no `vm`. */
+	if (fn == 0x1003u && len >= 12u &&
+	    get_unaligned_le32(payload + 8) == NV2080_NOTIFIERS_RUNLIST_PREEMPT_COMPLETE)
+		mdev_preempt_done(d, vm);
 	ev = kmalloc(struct_size(ev, data, len), GFP_KERNEL);
 	if (!ev)
 		return;
