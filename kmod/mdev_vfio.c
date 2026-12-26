@@ -349,7 +349,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		if (!bar1_wr_ok)
 			m->teardown_quarantined = true;
 	}
-	bitmap_zero(m->bar1_4k_bloom, 65536);
+	mdev_bar1_map_clear(m);
 	m->bar1_2m_cnt = 0;
 	m->bar1_has_mapped_vram = false;
 	smp_store_release(&m->bar1_has_pt_overlap, false);
@@ -1606,6 +1606,10 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	kvfree(m->ce_batch_state);
 	m->ce_batch_state = NULL;
 	kvfree(m->ce_orig_scratch);
+	kvfree(m->bar1_4k_map);
+	m->bar1_4k_map = NULL;
+	kvfree(m->bar1_new_4k_map);
+	m->bar1_new_4k_map = NULL;
 	m->ce_orig_scratch = NULL;
 	m->ce_orig_scratch_dw = 0;
 	kvfree(m->rpc_req_buf);
@@ -1731,7 +1735,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 	if (!bar1_wr_ok)
 		m->teardown_quarantined = true;
 
-	bitmap_zero(m->bar1_4k_bloom, 65536);
+	mdev_bar1_map_clear(m);
 	m->bar1_2m_cnt = 0;
 	m->bar1_has_mapped_vram = false;
 	smp_store_release(&m->bar1_has_pt_overlap, false);

@@ -2627,7 +2627,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						off++;
 					}
 				} else {
-					wr_err = vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, true);
+					wr_err = vgpu_rs_phys_vram_write_small(d, m->slice.base + pa, buf, len);
 				}
 				/* Always conservatively mark dirty across the attempted write range
 				 * EVEN on partial write error so any written prefix cannot escape
@@ -3298,6 +3298,29 @@ void vgpu_hw_bar1_init(struct vgpu_rs_dev *d)
 	}
 }
 
+void mdev_bar1_map_clear(struct vgpu_rs_mdev *m)
+{
+	if (m->bar1_4k_map)
+		bitmap_zero(m->bar1_4k_map, m->slice.size >> 12);
+}
+
+/* Both maps stay until the mdev goes. */
+static int mdev_bar1_map_alloc(struct vgpu_rs_mdev *m)
+{
+	size_t sz = BITS_TO_LONGS(m->slice.size >> 12) * sizeof(long);
+	int rc = 0;
+
+	mutex_lock(&m->pt_lock);
+	if (!m->bar1_4k_map)
+		m->bar1_4k_map = kvzalloc(sz, GFP_KERNEL);
+	if (!m->bar1_new_4k_map)
+		m->bar1_new_4k_map = kvzalloc(sz, GFP_KERNEL);
+	if (!m->bar1_4k_map || !m->bar1_new_4k_map)
+		rc = -ENOMEM;
+	mutex_unlock(&m->pt_lock);
+	return rc;
+}
+
 static bool mdev_revoke_bar1_hw_locked(struct vgpu_rs_mdev *m,
 				       const struct vgpu_bar1_slot *bslot)
 {
@@ -3309,7 +3332,7 @@ static bool mdev_revoke_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	memset(m->bar1_pt_hash, 0, (size_t)bslot->pd0_bytes);
 	wr_ok = (vgpu_rs_phys_vram_rw(d, bslot->pd0_pa, m->bar1_pd0_cache,
 				      (size_t)bslot->pd0_bytes, true) == 0);
-	bitmap_zero(m->bar1_4k_bloom, 65536);
+	mdev_bar1_map_clear(m);
 	m->bar1_2m_cnt = 0;
 	m->bar1_has_mapped_vram = false;
 	smp_store_release(&m->bar1_has_pt_overlap, false);
@@ -3340,7 +3363,7 @@ static bool mdev_pa_in_bar1_mapped_locked(const struct vgpu_rs_mdev *m, u64 pa)
 {
 	u32 i;
 
-	if (test_bit((unsigned long)((pa >> 12) & 0xffffULL), m->bar1_4k_bloom))
+	if (m->bar1_4k_map && pa < m->slice.size && test_bit((unsigned long)(pa >> 12), m->bar1_4k_map))
 		return true;
 	for (i = 0u; i < m->bar1_2m_cnt; i++) {
 		u64 base = m->bar1_2m_pa[i];
@@ -3405,7 +3428,6 @@ void mdev_mark_bar1_mapped_pts_dirty(struct vgpu_rs_mdev *m)
 
 struct mdev_bar1_cb_ctx {
 	struct vgpu_rs_mdev *m;
-	unsigned long *new_4k_bloom;
 	u32 new_2m_cnt;
 };
 
@@ -3433,7 +3455,9 @@ static void mdev_bar1_note_pt_bloom_cb(void *ctx, uint64_t pa)
 static void mdev_bar1_note_4k_cb(void *ctx, uint64_t gpa)
 {
 	struct mdev_bar1_cb_ctx *c = (struct mdev_bar1_cb_ctx *)ctx;
-	set_bit((unsigned long)((gpa >> 12) & 0xffffULL), c->new_4k_bloom);
+
+	if (gpa < c->m->slice.size)
+		__set_bit((unsigned long)(gpa >> 12), c->m->bar1_new_4k_map);
 }
 
 static void mdev_bar1_note_2m_cb(void *ctx, uint64_t gpa)
@@ -3445,7 +3469,7 @@ static void mdev_bar1_note_2m_cb(void *ctx, uint64_t gpa)
 
 static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 				    const struct vgpu_bar1_slot *bslot,
-				    u64 *g_pd0, unsigned long *new_4k_bloom)
+				    u64 *g_pd0)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_bar1_mirror_stats mstats;
@@ -3533,7 +3557,7 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	}
 
 	cb_ctx.m = m;
-	cb_ctx.new_4k_bloom = new_4k_bloom;
+	bitmap_zero(m->bar1_new_4k_map, m->slice.size >> 12);
 	cb_ctx.new_2m_cnt = 0u;
 	mops.ctx = &cb_ctx;
 	mops.read_guest = mdev_bar1_read_guest_cb;
@@ -3583,7 +3607,7 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 
 	if (mstats.changed) {
 		mdev_mark_bar1_mapped_pts_dirty_locked(m, false);
-		bitmap_copy(m->bar1_4k_bloom, new_4k_bloom, 65536);
+		swap(m->bar1_4k_map, m->bar1_new_4k_map);
 		memcpy(m->bar1_2m_pa, m->bar1_new_2m_pa, cb_ctx.new_2m_cnt * sizeof(u64));
 		m->bar1_2m_cnt = cb_ctx.new_2m_cnt;
 		m->bar1_has_mapped_vram = (mstats.has_mapped_vram != 0u);
@@ -3625,7 +3649,6 @@ int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m)
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_bar1_slot bslot;
 	u64 *g_pd0;
-	unsigned long *new_4k_bloom;
 	int rc;
 
 	if (!mdev_bar1_slot_info(d, m->bar1_slot, &bslot) || !m->bar1_scratch ||
@@ -3634,18 +3657,16 @@ int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m)
 		return 0;
 
 	g_pd0 = kmalloc((size_t)bslot.pd0_bytes, GFP_KERNEL);
-	new_4k_bloom = bitmap_zalloc(65536, GFP_KERNEL);
-	if (!g_pd0 || !new_4k_bloom) {
+	rc = mdev_bar1_map_alloc(m);
+	if (!g_pd0 || rc) {
 		kfree(g_pd0);
-		bitmap_free(new_4k_bloom);
 		return -ENOMEM;
 	}
 
 	mutex_lock(&m->pt_lock);
-	rc = mdev_sync_bar1_hw_locked(m, &bslot, g_pd0, new_4k_bloom);
+	rc = mdev_sync_bar1_hw_locked(m, &bslot, g_pd0);
 	mutex_unlock(&m->pt_lock);
 	kfree(g_pd0);
-	bitmap_free(new_4k_bloom);
 	return rc;
 }
 
@@ -3655,16 +3676,14 @@ int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry)
 	struct vgpu_bar1_slot bslot;
 	bool has_hw = mdev_bar1_slot_info(d, m->bar1_slot, &bslot) && (m->bar1_scratch != NULL);
 	u64 *g_pd0 = NULL;
-	unsigned long *new_4k_bloom = NULL;
 	unsigned long rflags;
 	int rc = 0;
 
 	if (entry != 0ULL && has_hw) {
 		g_pd0 = kmalloc((size_t)bslot.pd0_bytes, GFP_KERNEL);
-		new_4k_bloom = bitmap_zalloc(65536, GFP_KERNEL);
-		if (!g_pd0 || !new_4k_bloom) {
+		rc = mdev_bar1_map_alloc(m);
+		if (!g_pd0 || rc) {
 			kfree(g_pd0);
-			bitmap_free(new_4k_bloom);
 			return -ENOMEM;
 		}
 	}
@@ -3684,7 +3703,7 @@ int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry)
 		if (entry == 0ULL) {
 			rc = mdev_revoke_bar1_hw_locked(m, &bslot) ? 0 : -EIO;
 		} else {
-			rc = mdev_sync_bar1_hw_locked(m, &bslot, g_pd0, new_4k_bloom);
+			rc = mdev_sync_bar1_hw_locked(m, &bslot, g_pd0);
 			if (rc != 0) {
 				spin_lock_irqsave(&m->bar_root_lock, rflags);
 				m->bar1_pd3e = 0ULL;
@@ -3698,6 +3717,5 @@ int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry)
 	}
 	mutex_unlock(&m->pt_lock);
 	kfree(g_pd0);
-	bitmap_free(new_4k_bloom);
 	return rc;
 }

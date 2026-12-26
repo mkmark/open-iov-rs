@@ -1226,6 +1226,96 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 	return 0;
 }
 
+/* One aligned write of 1 to 8 bytes, posted like the guest's own store to its aperture.
+ * Windows fills page tables byte by byte, and a read-modify-write with a read back
+ * costs two PCIe round trips for each. vgpu_rs_phys_vram_flush() comes before
+ * anything that lets the GPU use the data; reads through the window are ordered. */
+int vgpu_rs_phys_vram_write_small(struct vgpu_rs_dev *d, u64 phys_fb_off,
+				  void *buf, size_t len)
+{
+	unsigned long flags;
+	u32 off = (u32)(phys_fb_off & 0xfffffULL);
+	u32 reg_val = (u32)((phys_fb_off & ~0xfffffULL) >> 16);
+	void __iomem *p;
+
+	if (!d || !d->bar0_lo || !d->pramin_wc || !READ_ONCE(d->pramin_bytes) || !is_power_of_2(len) || len > 8u ||
+	    (off & (len - 1u)) != 0u || !buf ||
+	    phys_fb_off + len < phys_fb_off || (d->fb_bytes && phys_fb_off + len > d->fb_bytes))
+		return vgpu_rs_phys_vram_rw(d, phys_fb_off, buf, len, true);
+
+	spin_lock_irqsave(&d->pramin_lock, flags);
+	if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
+		mb();
+		writel(reg_val, d->bar0_lo + d->chip.reg_pbus_bar0_window);
+		d->pramin_win_valid = readl(d->bar0_lo + d->chip.reg_pbus_bar0_window) == reg_val;
+		rmb();
+		if (!d->pramin_win_valid) {
+			spin_unlock_irqrestore(&d->pramin_lock, flags);
+			return -EIO;
+		}
+		d->pramin_win_cur = reg_val;
+		/* That read pushed the writes of the old position. */
+		WRITE_ONCE(d->pramin_posted, false);
+	}
+	p = d->pramin_wc + off;
+	switch (len) {
+	case 1: writeb(*(u8 *)buf, p); break;
+	case 2: writew(get_unaligned_le16(buf), p); break;
+	case 4: writel(get_unaligned_le32(buf), p); break;
+	default: writeq(get_unaligned_le64(buf), p); break;
+	}
+	wmb();
+	d->pramin_posted_off = off & ~3u;
+	WRITE_ONCE(d->pramin_posted, true);
+	spin_unlock_irqrestore(&d->pramin_lock, flags);
+	return 0;
+}
+
+void vgpu_rs_phys_vram_flush(struct vgpu_rs_dev *d)
+{
+	unsigned long flags;
+
+	if (!d || !READ_ONCE(d->pramin_posted))
+		return;
+	spin_lock_irqsave(&d->pramin_lock, flags);
+	if (d->pramin_posted) {
+		mb();
+		(void)readl(d->pramin_wc + d->pramin_posted_off);
+		rmb();
+		WRITE_ONCE(d->pramin_posted, false);
+	}
+	spin_unlock_irqrestore(&d->pramin_lock, flags);
+}
+
+/* Do single-byte writes change their byte only? Tested on a page that no guest owns yet. */
+static void vgpu_rs_probe_pramin_bytes(struct vgpu_rs_dev *d, u64 fb_off)
+{
+	u8 *want = kmalloc(PAGE_SIZE, GFP_KERNEL), *got = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	bool same = false;
+	u32 i;
+
+	if (!want || !got)
+		goto out;
+	for (i = 0; i < PAGE_SIZE; i++)
+		want[i] = (u8)(i * 7u + (i >> 8));
+	if (vgpu_rs_phys_vram_rw(d, fb_off, want, PAGE_SIZE, true))
+		goto out;
+	WRITE_ONCE(d->pramin_bytes, true);
+	for (i = 0; i < PAGE_SIZE; i += 1u + (i % 3u)) {
+		want[i] ^= 0xa5u;
+		(void)vgpu_rs_phys_vram_write_small(d, fb_off + i, &want[i], 1);
+	}
+	same = !vgpu_rs_phys_vram_rw(d, fb_off, got, PAGE_SIZE, false) &&
+	       !memcmp(want, got, PAGE_SIZE);
+	WRITE_ONCE(d->pramin_bytes, same);
+	memset(want, 0, PAGE_SIZE);
+	(void)vgpu_rs_phys_vram_rw(d, fb_off, want, PAGE_SIZE, true);
+	pr_info("vgpu_rs: VRAM window byte writes %s\n", same ? "on" : "off, wrong data");
+out:
+	kfree(want);
+	kfree(got);
+}
+
 /* Use burst reads only if the window answers them with the right data. Tested on
  * two pages 1 MiB apart at `fb_off`, which no guest owns yet. */
 static void vgpu_rs_probe_pramin_burst(struct vgpu_rs_dev *d, u64 fb_off)
@@ -1981,8 +2071,10 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	d->fb_bytes = fb_bytes;
 	d->usable_base = usable_base;
 	d->usable_size = usable_size;
-	if (usable_size >= 0x200000ULL)
+	if (usable_size >= 0x200000ULL) {
 		vgpu_rs_probe_pramin_burst(d, usable_base);
+		vgpu_rs_probe_pramin_bytes(d, usable_base);
+	}
 
 	d->fbheap = kvzalloc(vgpu_fbheap_storage_size(), GFP_KERNEL);
 	d->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);
@@ -3434,6 +3526,8 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 
 	/* Rule #5: restore bus mastering after clean-board check. */
 	pci_set_master(d->pdev);
+	/* Every read of the VRAM window would wait for the link to wake up. */
+	(void)pci_disable_link_state(d->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
 
 	lmr = d->chip.reg_local_memory_range ? kmod_mmio_read32(d, d->chip.reg_local_memory_range) : 0;
 	fb_mb = d->chip.reg_usable_fb_size_mb ? kmod_mmio_read32(d, d->chip.reg_usable_fb_size_mb) : 0;

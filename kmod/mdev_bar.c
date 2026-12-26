@@ -1146,6 +1146,7 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 		return;
 	}
 
+	vgpu_rs_phys_vram_flush(m->parent);
 	if (mdev_bar1_needs_sync(m) && mdev_sync_bar1_hw(m) != 0) {
 		pr_err_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (BAR1 sync/flush failed)\n",
 				   m->vm_id, guest_tok);

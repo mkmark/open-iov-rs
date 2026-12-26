@@ -288,7 +288,10 @@ struct vgpu_rs_mdev {
 	u64 bar1_pd0_cache[VGPU_MDEV_BAR1_MAX_PD0_SLOTS * 2u];
 	u64 bar1_pt_hash[VGPU_MDEV_BAR1_MAX_PD0_SLOTS * 2u];
 	unsigned long *bar1_pt_bloom; /* VGPU_PT_MAP_BITS */
-	DECLARE_BITMAP(bar1_4k_bloom, 65536);
+	/* VRAM pages of the slice that BAR1 maps with 4 KiB or 64 KiB leaves, one bit each:
+	 * a false hit costs a page-table read on every doorbell. pt_lock */
+	unsigned long *bar1_4k_map;
+	unsigned long *bar1_new_4k_map; /* scratch of a BAR1 sync */
 	u64 bar1_2m_pa[VGPU_MDEV_BAR1_MAX_PD0_SLOTS];
 	u64 bar1_new_2m_pa[VGPU_MDEV_BAR1_MAX_PD0_SLOTS]; /* scratch under pt_lock (off stack) */
 	u32 bar1_2m_cnt;
@@ -931,6 +934,7 @@ bool mdev_chan_overlaps_unmap(const struct vgpu_guest_chan *ch, u64 u_lo, u64 u_
 void mdev_free_staged_pbs(struct list_head *pbs);
 bool mdev_commit_staged_pbs(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				   struct list_head *pbs);
+void mdev_bar1_map_clear(struct vgpu_rs_mdev *m);
 void mdev_ce_load_init_regs(const struct vgpu_guest_chan *ch,
 			    struct vgpu_ce_chan_regs *init_regs,
 			    bool carry_skip);

@@ -178,6 +178,9 @@ struct vgpu_rs_dev {
 	u32 pramin_win_cur;
 	bool pramin_win_valid;
 	bool pramin_burst;	/* 64-byte reads through pramin_wc work */
+	bool pramin_bytes;	/* so do single-byte writes */
+	bool pramin_posted;	/* pramin_lock: small writes not read back yet */
+	u32 pramin_posted_off;
 	u8 *rpc_tx_buf;
 	u8 *rpc_rx_buf;
 	struct vgpu_gsp_static_info static_info;
@@ -242,6 +245,9 @@ struct vgpu_rs_dev {
 /* Host GPU helpers implemented in vgpu_rs_kmod.c */
 u32 vgpu_rs_phys_read32(struct vgpu_rs_dev *d, u32 off);
 void vgpu_rs_phys_write32(struct vgpu_rs_dev *d, u32 off, u32 val);
+int vgpu_rs_phys_vram_write_small(struct vgpu_rs_dev *d, u64 phys_fb_off,
+				  void *buf, size_t len);
+void vgpu_rs_phys_vram_flush(struct vgpu_rs_dev *d);
 int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 			 void *buf, size_t len, bool write);
 int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len);
