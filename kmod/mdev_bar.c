@@ -600,6 +600,10 @@ static void mdev_dump_active_chans(struct vgpu_rs_mdev *m)
 	mutex_unlock(&m->chan_lock);
 }
 
+/* Polls of 300 to 600 us for ring entries that do not make sense yet, about 0.5 s. The
+ * vCPU that writes them may be the one held in the doorbell for VGPU_DB_WAIT_MS. */
+#define VGPU_DB_RING_WAITS 1000u
+
 static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 {
 	struct vgpu_rs_dev *d = m->parent;
@@ -633,6 +637,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 	LIST_HEAD(staged_pbs);
 	LIST_HEAD(staged_pres);
 	u64 overlay_seq = 0ULL;
+	u32 ring_waits = 0u;
 	int db_try;
 
 	memset(&pre_ticket, 0, sizeof(pre_ticket));
@@ -642,6 +647,8 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		u32 leg_rec_claims = 0u;
 
 		memset(&rsem, 0, sizeof(rsem));
+		rsem.ring_last = ring_waits >= VGPU_DB_RING_WAITS;
+		rsem.ring_only = db_try != 0;
 		mutex_lock(&m->chan_lock);
 		/* Check release-state & admission BEFORE scanning CE or applying
 		 * any VRAM pre-copy side effect (Astra Round-3 #4). */
@@ -696,7 +703,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 					ce_ok = mdev_translate_ce_gpfifo(m, ch, &ce_touched_pt,
 									 &ce_did_phys, &ce_pre_copied,
 									 &ce_unapplied_pt,
-									 db_try == 0 ? &rsem : NULL,
+									 &rsem,
 									 &staged_pbs,
 									 &staged_pres);
 					atomic64_inc(&m->prof_ce_ops);
@@ -709,8 +716,8 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 					if (!ce_ok) {
 						mdev_free_staged_pbs(&staged_pbs);
 						mdev_free_staged_pres(&staged_pres);
-						pr_warn_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (CE guard rejected)\n",
-								    m->vm_id, host_tok);
+						pr_warn_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (CE guard rejected, %u ring polls)\n",
+								    m->vm_id, host_tok, ring_waits);
 					} else {
 						have_ce_rollback = true;
 						safe = true;
@@ -818,6 +825,16 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 
 		if (leg_rec_claims > 0u) {
 			mdev_finish_ce_reconcile(m, leg_rec_claims);
+			continue;
+		}
+		if (!rsem.needed && ring_waits > 0u && ring_waits < VGPU_DB_RING_WAITS)
+			pr_info_ratelimited("vgpu_rs[vm%u]: tok=0x%x ring entries complete after %u polls (pass %d)\n",
+					    m->vm_id, host_tok, ring_waits, db_try);
+		if (rsem.needed && rsem.ring) {
+			/* mdev_translate_ce_gpfifo(): entries may not be written yet. */
+			ring_waits = fatal_signal_pending(current) ? VGPU_DB_RING_WAITS : ring_waits + 1u;
+			usleep_range(300, 600);
+			db_try--;
 			continue;
 		}
 		if (rsem.needed) {

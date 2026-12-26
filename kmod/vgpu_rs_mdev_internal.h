@@ -880,6 +880,9 @@ int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m);
 int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry);
 
 struct vgpu_ce_retry_sem {
+	bool ring;      /* wait for the ring to change, not for a semaphore */
+	bool ring_last; /* in: do not ask for that again */
+	bool ring_only; /* in: do not ask for a semaphore */
 	bool needed;
 	bool is_va_miss;
 	u64 pa;

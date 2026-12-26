@@ -1256,6 +1256,29 @@ void mdev_ce_restore_regs(struct vgpu_guest_chan *ch,
 	ch->ce_src_origin = regs->src_origin;
 }
 
+/* Scans of one doorbell while the ring keeps changing. */
+#define VGPU_CE_RING_RESCANS 16u
+
+/* Are the `n` entries from `start` still what the scan read? */
+static bool mdev_ce_ring_unchanged(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
+				   const u32 *seen, u32 start, u32 n, u32 entries)
+{
+	u32 done = 0u;
+
+	while (done < n) {
+		u32 pos = (start + done) % entries;
+		u32 cnt = min3(n - done, entries - pos, VGPU_CE_GPE_CHUNK);
+
+		if (mdev_ce_rw_va(m, ch, ch->gp_offset + (u64)pos * 8ULL,
+				  m->ce_gpe_buf, (size_t)cnt * 8u, false))
+			return true; /* the scan reports read errors */
+		if (memcmp(m->ce_gpe_buf, seen + done * 2u, (size_t)cnt * 8u))
+			return false;
+		done += cnt;
+	}
+	return true;
+}
+
 bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				     bool *out_touched_pt, bool *out_did_phys,
 				     bool *out_pre_copied, bool *out_unapplied_pt,
@@ -1272,6 +1295,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	LIST_HEAD(staged_pres);
 	struct vgpu_ce_staged_pb *spb;
 	bool ok_all = true;
+	u32 *seen = NULL, n_new = 0u, n_seen, rescans = 0u;
 
 	if (out_touched_pt)
 		*out_touched_pt = false;
@@ -1324,6 +1348,18 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		}
 	}
 
+	/* Windows rings the doorbell for a run of padding entries and lets the entries behind
+	 * them be filled in while the GPU works through the padding. Until then they hold
+	 * zeros or a submission of the last lap, whose pushbuffers may be reused. So keep
+	 * what was read, and scan again if the ring is different afterwards. */
+	n_new = (gp_put + entries - ch->last_gp_put) % entries;
+	if (n_new) {
+		seen = kvmalloc_array(n_new, 2u * sizeof(u32), GFP_KERNEL);
+		if (!seen)
+			return false;
+	}
+rescan:
+	n_seen = 0u;
 	mdev_ce_load_init_regs(ch, &init_regs, true);
 
 	inst_cnt = mdev_snapshot_inst_bases(m, m->ce_inst_snap, ARRAY_SIZE(m->ce_inst_snap));
@@ -1332,10 +1368,10 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 				  (m->fence_q && vgpu_fence_queue_has_pending(m->fence_q)) ? 1u : 0u,
 				  m->slice.base, m->slice.size,
 				  m->ce_inst_snap, inst_cnt) != VGPU_OK)
-		return false;
+		goto err_seen;
 	if (m->parent && m->parent->chip_detected &&
 	    vgpu_ce_batch_set_profile_v1(m->ce_batch_state, m->parent->chip.profile_id) != VGPU_OK)
-		return false;
+		goto err_seen;
 
 	cb_ctx.m = m;
 	cb_ctx.ch = ch;
@@ -1381,6 +1417,11 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		gpe[0] = m->ce_gpe_buf[gpe_pos * 2u];
 		gpe[1] = m->ce_gpe_buf[gpe_pos * 2u + 1u];
 		gpe_pos++;
+		if (n_seen < n_new) {
+			seen[n_seen * 2u] = gpe[0];
+			seen[n_seen * 2u + 1u] = gpe[1];
+			n_seen++;
+		}
 		if (vgpu_ce_batch_carry_skip_v1(m->ce_batch_state) > 0u && (gpe[0] & 3u) != 0u) {
 			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: conditional GPE with carry_skip\n", m->vm_id);
 			ok_all = false;
@@ -1510,6 +1551,26 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	(void)vgpu_ce_batch_finish_v1(m->ce_batch_state, &sum,
 				      m->ce_batch_dirty_pages, ARRAY_SIZE(m->ce_batch_dirty_pages),
 				      m->ce_batch_miss_vas, ARRAY_SIZE(m->ce_batch_miss_vas));
+	if (n_seen && rescans < VGPU_CE_RING_RESCANS &&
+	    !mdev_ce_ring_unchanged(m, ch, seen, ch->last_gp_put, n_seen, entries)) {
+		mdev_free_staged_pbs(&staged_pbs);
+		mdev_free_staged_pres(&staged_pres);
+		rescans++;
+		steps = 0u;
+		ok_all = true;
+		goto rescan;
+	}
+	kvfree(seen);
+	seen = NULL;
+	/* Not filled in yet? The caller waits without chan_lock and comes back. Nothing is
+	 * rung meanwhile, so this is safe for every reason. */
+	if (!ok_all && retry_sem && !retry_sem->ring_last) {
+		retry_sem->needed = true;
+		retry_sem->ring = true;
+		mdev_free_staged_pbs(&staged_pbs);
+		mdev_free_staged_pres(&staged_pres);
+		return true;
+	}
 	if (!ok_all && sum.fail_reason != 0u) {
 		pr_warn_ratelimited("vgpu_rs[vm%u]: CE Rust guard fail reason=%u w0=0x%llx w1=0x%llx\n",
 				    m->vm_id, sum.fail_reason, sum.fail_word0, sum.fail_word1);
@@ -1520,7 +1581,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	 * DST_VIRT (cross-channel paging fence), abort cleanly without committing so the caller
 	 * can wait for the semaphore with chan_lock unlocked (deadlock-free), mirror the newly
 	 * landed PTE path, and re-translate once satisfied. */
-	if (ok_all && retry_sem && sum.batch_unsat_acq &&
+	if (ok_all && retry_sem && !retry_sem->ring_only && sum.batch_unsat_acq &&
 	    (sum.batch_unapplied_pt || sum.miss_va_cnt > 0u) && sum.unsat_sva) {
 		u64 rpa = 0;
 		bool rsys = false;
@@ -1640,6 +1701,10 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	if (out_unapplied_pt)
 		*out_unapplied_pt = sum.batch_unapplied_pt != 0u;
 	return true;
+
+err_seen:
+	kvfree(seen);
+	return false;
 }
 
 /* -------------------------------------------------------------------------
