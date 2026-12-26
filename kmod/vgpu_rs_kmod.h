@@ -68,6 +68,8 @@ enum vgpu_pf_stop_state {
 	VGPU_PF_STOP_FAILED = 3,
 };
 
+struct vgpu_bar1_win;
+
 struct vgpu_rs_dev {
 	struct pci_dev *pdev;
 	struct pci_dev *bridge;
@@ -181,6 +183,8 @@ struct vgpu_rs_dev {
 	bool pramin_bytes;	/* so do single-byte writes */
 	bool pramin_posted;	/* pramin_lock: small writes not read back yet */
 	u32 pramin_posted_off;
+	struct vgpu_bar1_win *bar1_win; /* host-only BAR1 windows for VRAM reads, NULL: none */
+	u64 bar1_rm_pd0_pa;	/* PD0 of the first 512 MiB of BAR1 */
 	u8 *rpc_tx_buf;
 	u8 *rpc_rx_buf;
 	struct vgpu_gsp_static_info static_info;
@@ -248,6 +252,8 @@ void vgpu_rs_phys_write32(struct vgpu_rs_dev *d, u32 off, u32 val);
 int vgpu_rs_phys_vram_write_small(struct vgpu_rs_dev *d, u64 phys_fb_off,
 				  void *buf, size_t len);
 void vgpu_rs_phys_vram_flush(struct vgpu_rs_dev *d);
+bool vgpu_rs_bar1_win_read(struct vgpu_rs_dev *d, u64 pa, void *buf, size_t len);
+void vgpu_rs_read_wc_lines(void *dst, const void __iomem *src, size_t len);
 int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 			 void *buf, size_t len, bool write);
 int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len);

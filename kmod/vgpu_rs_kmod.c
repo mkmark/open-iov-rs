@@ -1065,7 +1065,7 @@ static int stage_booter_dma(struct vgpu_rs_dev *d, const struct firmware *fw,
  * line per PCIe read, where readq() costs a round trip per 8 bytes. Call it
  * between kernel_fpu_begin() and kernel_fpu_end(). The fences drop lines that
  * were fetched before, possibly through another window position. */
-static void vgpu_rs_read_wc_lines(void *dst, const void __iomem *src, size_t len)
+void vgpu_rs_read_wc_lines(void *dst, const void __iomem *src, size_t len)
 {
 	u8 *d = dst;
 	const u8 *s = (const u8 __force *)src;
@@ -1113,6 +1113,9 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 		return -EINVAL;
 	if (d->fb_bytes && phys_fb_off + len > d->fb_bytes)
 		return -ERANGE;
+
+	if (!write && len >= 32u && vgpu_rs_bar1_win_read(d, phys_fb_off, buf, len))
+		return 0;
 
 	/* Bound pramin_lock hold to at most 4 KiB per acquire so large copies
 	 * never disable host IRQs for extended durations (Astra #25).

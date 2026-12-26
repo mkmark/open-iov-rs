@@ -2972,6 +2972,270 @@ u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m)
 	return pd3e;
 }
 
+/* Windows of 2 MiB in the part of BAR1 that no guest slot covers, for the host's own VRAM
+ * reads. The GPU answers 64-byte reads there, while the PRAMIN window takes a round trip
+ * for 8 bytes or splits a line. The addresses read most (pushbuffers) lie in a few 2 MiB
+ * blocks. A block gets a window after some reads; until then PRAMIN serves it. */
+#define VGPU_BWIN_FIRST 16u /* PD0 entry, 32 MiB */
+#define VGPU_BWIN_CNT   16u
+#define VGPU_BWIN_SHIFT 21u
+#define VGPU_BWIN_HOT   8u  /* reads before a block gets a window */
+#define VGPU_BWIN_CAND  64u
+
+struct vgpu_bar1_win {
+	struct vgpu_rs_dev *d;
+	void __iomem *map;
+	bool on;
+	spinlock_t lock; /* all below */
+	struct {
+		u64 blk; /* VRAM address >> 21, ~0: unmapped */
+		u32 users;
+		unsigned long used; /* jiffies */
+	} w[VGPU_BWIN_CNT];
+	struct {
+		u64 blk;
+		u32 cnt;
+	} cand[VGPU_BWIN_CAND];
+	u64 want; /* block for the worker, ~0: none */
+	struct work_struct work;
+};
+
+static int vgpu_bar1_win_pde(struct vgpu_rs_dev *d, u32 k, u64 leaf)
+{
+	u64 e[2] = { leaf, 0ULL };
+	int rc = vgpu_rs_phys_vram_rw(d, d->bar1_rm_pd0_pa + (VGPU_BWIN_FIRST + k) * 16ULL,
+				      e, sizeof(e), true);
+
+	return rc ? rc : mdev_flush_phys_mmu(d);
+}
+
+static u64 vgpu_bar1_win_leaf(struct vgpu_rs_dev *d, u64 pa)
+{
+	return dev_is_v3(d) ? (0x09ULL | (pa & 0x000000fffffff000ULL))
+			    : (((pa >> 4) & 0x000fffffffffff00ULL) | 0x09ULL);
+}
+
+/* Move the window that was not used for the longest time. */
+static void vgpu_bar1_win_work(struct work_struct *work)
+{
+	struct vgpu_bar1_win *b = container_of(work, struct vgpu_bar1_win, work);
+	unsigned long flags;
+	u32 k, best = VGPU_BWIN_CNT;
+	u64 blk;
+	bool ok;
+
+	spin_lock_irqsave(&b->lock, flags);
+	blk = b->want;
+	for (k = 0; k < VGPU_BWIN_CNT; k++) {
+		if (b->w[k].users)
+			continue;
+		if (b->w[k].blk == ~0ULL) {
+			best = k;
+			break;
+		}
+		if (time_after(jiffies, b->w[k].used + HZ / 10) &&
+		    (best == VGPU_BWIN_CNT || time_before(b->w[k].used, b->w[best].used)))
+			best = k;
+	}
+	if (blk == ~0ULL || best == VGPU_BWIN_CNT || !b->on) {
+		b->want = ~0ULL;
+		spin_unlock_irqrestore(&b->lock, flags);
+		return;
+	}
+	b->w[best].blk = ~0ULL;
+	spin_unlock_irqrestore(&b->lock, flags);
+
+	ok = vgpu_bar1_win_pde(b->d, best, vgpu_bar1_win_leaf(b->d, blk << VGPU_BWIN_SHIFT)) == 0;
+
+	spin_lock_irqsave(&b->lock, flags);
+	if (ok) {
+		b->w[best].blk = blk;
+		b->w[best].used = jiffies;
+	} else {
+		WRITE_ONCE(b->on, false);
+	}
+	b->want = ~0ULL;
+	spin_unlock_irqrestore(&b->lock, flags);
+	if (!ok)
+		pr_err("vgpu_rs: BAR1 read windows off, MMU flush failed\n");
+}
+
+/* Read VRAM through a window. False: the caller has to use PRAMIN. */
+bool vgpu_rs_bar1_win_read(struct vgpu_rs_dev *d, u64 pa, void *buf, size_t len)
+{
+#ifdef CONFIG_X86_64
+	struct vgpu_bar1_win *b = READ_ONCE(d->bar1_win);
+	u64 blk = pa >> VGPU_BWIN_SHIFT;
+	const u8 __iomem *src;
+	unsigned long flags;
+	u8 *p = buf;
+	u32 k, c;
+
+	if (!b || !READ_ONCE(b->on) || irqs_disabled() || !irq_fpu_usable() ||
+	    len > 4096u || (pa + len - 1u) >> VGPU_BWIN_SHIFT != blk)
+		return false;
+	spin_lock_irqsave(&b->lock, flags);
+	for (k = 0; k < VGPU_BWIN_CNT && b->w[k].blk != blk; k++)
+		;
+	if (k == VGPU_BWIN_CNT || !b->on) {
+		c = hash_64(blk, ilog2(VGPU_BWIN_CAND));
+		if (b->cand[c].blk != blk) {
+			b->cand[c].blk = blk;
+			b->cand[c].cnt = 0u;
+		}
+		if (++b->cand[c].cnt >= VGPU_BWIN_HOT && b->on && b->want == ~0ULL) {
+			b->cand[c].cnt = 0u;
+			b->want = blk;
+			schedule_work(&b->work);
+		}
+		spin_unlock_irqrestore(&b->lock, flags);
+		return false;
+	}
+	b->w[k].users++;
+	b->w[k].used = jiffies;
+	spin_unlock_irqrestore(&b->lock, flags);
+
+	/* Small writes of the host may still be on their way through PRAMIN. */
+	vgpu_rs_phys_vram_flush(d);
+	src = (const u8 __iomem *)b->map + ((u64)k << VGPU_BWIN_SHIFT) +
+	      (pa & ((1ULL << VGPU_BWIN_SHIFT) - 1ULL));
+	kernel_fpu_begin();
+	while (len) {
+		u32 off = (u32)((uintptr_t)src & 63u);
+		size_t n;
+
+		if (off || len < 64u) {
+			u8 line[64];
+
+			n = min_t(size_t, len, 64u - off);
+			vgpu_rs_read_wc_lines(line, src - off, 64u);
+			memcpy(p, line + off, n);
+		} else {
+			n = len & ~(size_t)63u;
+			vgpu_rs_read_wc_lines(p, src, n);
+		}
+		p += n;
+		src += n;
+		len -= n;
+	}
+	kernel_fpu_end();
+
+	spin_lock_irqsave(&b->lock, flags);
+	b->w[k].users--;
+	spin_unlock_irqrestore(&b->lock, flags);
+	return true;
+#else
+	return false;
+#endif
+}
+
+static void vgpu_bar1_win_fini(struct vgpu_rs_dev *d)
+{
+	struct vgpu_bar1_win *b = d->bar1_win;
+	unsigned long flags;
+	u32 k, busy;
+
+	if (!b)
+		return;
+	WRITE_ONCE(d->bar1_win, NULL);
+	spin_lock_irqsave(&b->lock, flags);
+	WRITE_ONCE(b->on, false);
+	spin_unlock_irqrestore(&b->lock, flags);
+	cancel_work_sync(&b->work);
+	do {
+		busy = 0u;
+		spin_lock_irqsave(&b->lock, flags);
+		for (k = 0; k < VGPU_BWIN_CNT; k++)
+			busy += b->w[k].users;
+		spin_unlock_irqrestore(&b->lock, flags);
+		if (busy)
+			usleep_range(10, 50);
+	} while (busy);
+	for (k = 0; k < VGPU_BWIN_CNT; k++)
+		(void)vgpu_bar1_win_pde(d, k, 0ULL);
+	iounmap(b->map);
+	kfree(b);
+}
+
+/* Set the windows up if BAR1 has the room and they give the right data faster. */
+static void vgpu_bar1_win_init(struct vgpu_rs_dev *d)
+{
+#ifdef CONFIG_X86_64
+	u64 test_pa = d->bar1_vram_pt_pool + d->bar1_layout.scratch_off, t, t_win = 0, t_pramin = 0;
+	u64 pde[VGPU_BWIN_CNT * 2u];
+	u32 *want = NULL, *got = NULL, i, pass, used = 0u;
+	struct vgpu_bar1_win *b;
+	bool same = true;
+
+	if (!d->bar1_hw_ready || !d->bar1_rm_pd0_pa || d->bar1_win ||
+	    !boot_cpu_has(X86_FEATURE_XMM4_1))
+		return;
+	if (vgpu_rs_phys_vram_rw(d, d->bar1_rm_pd0_pa + VGPU_BWIN_FIRST * 16ULL, pde,
+				 sizeof(pde), false))
+		return;
+	for (i = 0; i < ARRAY_SIZE(pde); i++)
+		used += pde[i] != 0ULL;
+	if (used) {
+		pr_info("vgpu_rs: BAR1 read windows off, %u page table entries in use\n", used);
+		return;
+	}
+	b = kzalloc(sizeof(*b), GFP_KERNEL);
+	want = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	got = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!b || !want || !got)
+		goto fail;
+	b->d = d;
+	spin_lock_init(&b->lock);
+	INIT_WORK(&b->work, vgpu_bar1_win_work);
+	b->want = ~0ULL;
+	for (i = 0; i < VGPU_BWIN_CNT; i++)
+		b->w[i].blk = ~0ULL;
+	for (i = 0; i < VGPU_BWIN_CAND; i++)
+		b->cand[i].blk = ~0ULL;
+	b->map = ioremap_wc(d->bar1_phys_base + ((u64)VGPU_BWIN_FIRST << VGPU_BWIN_SHIFT),
+			    (size_t)VGPU_BWIN_CNT << VGPU_BWIN_SHIFT);
+	if (!b->map)
+		goto fail;
+	b->on = true;
+	for (pass = 0; same && pass < 4u; pass++) {
+		u32 k = pass % 2u ? VGPU_BWIN_CNT - 1u : 0u;
+
+		for (i = 0; i < PAGE_SIZE / 4u; i++)
+			want[i] = (pass + 1u) * 0x9e3779b9u * (i + 1u);
+		same = !vgpu_rs_phys_vram_rw(d, test_pa, want, PAGE_SIZE, true) &&
+		       !vgpu_bar1_win_pde(d, k, vgpu_bar1_win_leaf(d, test_pa));
+		t = ktime_get_ns();
+		same = same && !vgpu_rs_phys_vram_rw(d, test_pa, got, PAGE_SIZE, false) &&
+		       !memcmp(want, got, PAGE_SIZE);
+		t_pramin += ktime_get_ns() - t;
+		memset(got, 0, PAGE_SIZE);
+		b->w[k].blk = test_pa >> VGPU_BWIN_SHIFT;
+		WRITE_ONCE(d->bar1_win, b);
+		t = ktime_get_ns();
+		/* Not aligned, as pushbuffers are. */
+		same = same && vgpu_rs_bar1_win_read(d, test_pa + 4u, got, PAGE_SIZE - 8u) &&
+		       !memcmp(want + 1, got, PAGE_SIZE - 8u);
+		t_win += ktime_get_ns() - t;
+		WRITE_ONCE(d->bar1_win, NULL);
+		b->w[k].blk = ~0ULL;
+		same = same && !vgpu_bar1_win_pde(d, k, 0ULL);
+	}
+	memset(want, 0, PAGE_SIZE);
+	(void)vgpu_rs_phys_vram_rw(d, test_pa, want, PAGE_SIZE, true);
+	pr_info("vgpu_rs: BAR1 read windows %s (4 KiB in %llu ns, PRAMIN %llu ns)\n",
+		!same ? "off, wrong data" : t_win < t_pramin ? "on" : "off, not faster",
+		t_win / 4u, t_pramin / 4u);
+	WRITE_ONCE(d->bar1_win, b);
+	b = NULL;
+	if (!same || t_win >= t_pramin)
+		vgpu_bar1_win_fini(d);
+fail:
+	kfree(b);
+	kfree(want);
+	kfree(got);
+#endif
+}
+
 /* Phase C: Partitioned physical BAR1 hardware aperture (single Verus-proved layout source):
  * - Native PF ReBAR mode (4 GiB / 8 GiB): Multi-PD0 layout via PD1[1..12],
  *   providing up to 24 x 256 MiB full-BAR1 EPT slots in [512 MiB..6.5 GiB)
@@ -2981,6 +3245,7 @@ void vgpu_hw_bar1_fini(struct vgpu_rs_dev *d)
 {
 	if (!d)
 		return;
+	vgpu_bar1_win_fini(d);
 	if (d->bar1_hw_ready) {
 		if (d->bar1_rebar_mode && d->bar1_vram_pd1_pa && d->bar1_pd1_count) {
 			u64 zeros[VGPU_MDEV_BAR1_REBAR_MAX_PD1];
@@ -3119,7 +3384,7 @@ static bool vgpu_hw_bar1_selftest_slot(struct vgpu_rs_dev *d, u64 pd0_entry_pa,
 	return got4k == 0xfeedfaceu && back4k == 0x87654321u;
 }
 
-void vgpu_hw_bar1_init(struct vgpu_rs_dev *d)
+static void vgpu_hw_bar1_slots_init(struct vgpu_rs_dev *d)
 {
 	u64 bar1_pde_pa = d->static_info.bar1_pde_base;
 	u64 orig_pd3e = 0, orig_pd2e0 = 0, orig_pd1_pa = 0, orig_pd1e0 = 0, orig_pd0_pa = 0;
@@ -3177,6 +3442,8 @@ void vgpu_hw_bar1_init(struct vgpu_rs_dev *d)
 			orig_pd3e);
 		return;
 	}
+
+	d->bar1_rm_pd0_pa = orig_pd0_pa;
 
 	/* Path A: Native PF ReBAR Multi-PD0 mode via Verus-proved vgpu_bar1_layout_v1. */
 	if (vgpu_bar1_layout_v1(d->bar1_phys_len, d->bar1_vram_pt_pool_size,
@@ -3296,6 +3563,12 @@ void vgpu_hw_bar1_init(struct vgpu_rs_dev *d)
 			pr_warn("vgpu_rs: Phase C physical BAR1 legacy self-test FAILED — using trapped BAR1\n");
 		}
 	}
+}
+
+void vgpu_hw_bar1_init(struct vgpu_rs_dev *d)
+{
+	vgpu_hw_bar1_slots_init(d);
+	vgpu_bar1_win_init(d);
 }
 
 void mdev_bar1_map_clear(struct vgpu_rs_mdev *m)
