@@ -1491,6 +1491,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	}
 rescan:
 	n_seen = 0u;
+	m->ce_pb_scan++;
 	if (again)
 		init_regs = again->regs;
 	else
@@ -1526,8 +1527,6 @@ rescan:
 		u64 init_pb_ext_base = again ? again->pb_ext_base : ch->gp_pb_ext_base;
 		u64 batch_pb_ext_base = init_pb_ext_base;
 		u32 gpe_pos = 0u, gpe_cnt = 0u;
-		u64 memo_va = 0ULL;
-		u32 memo_dw = 0u;
 
 	while (cur != gp_put && steps < entries && ok_all) {
 		u32 gpe[2] = { 0, 0 };
@@ -1584,6 +1583,7 @@ rescan:
 		if (dw > 0u && !vgpu_ce_batch_try_skip_dw_v1(m->ce_batch_state, dw)) {
 			u32 stack_pb[64];
 			u32 *pb;
+			struct vgpu_ce_pb_memo *memo = NULL;
 			bool pb_heap = false;
 			uint32_t dirty_u32 = 0u;
 			int32_t s_rc;
@@ -1598,10 +1598,14 @@ rescan:
 				}
 				pb_heap = true;
 			}
-			/* The padding entries all name one small pushbuffer: read it once
-			 * per run. Every entry is still scanned. */
-			if (dw == memo_dw && pb_va == memo_va) {
-				memcpy(pb, m->ce_pb_memo, (size_t)dw * 4u);
+			/* The padding entries all name one small pushbuffer, and Windows
+			 * submits others many times: read each once per scan. Every entry
+			 * is still scanned. */
+			if (m->ce_pb_memo && dw <= VGPU_CE_PB_MEMO_DW)
+				memo = &m->ce_pb_memo[hash_64(pb_va, ilog2(VGPU_CE_PB_MEMO_CNT))];
+			if (memo && memo->scan == m->ce_pb_scan && memo->va == pb_va &&
+			    memo->dw == dw) {
+				memcpy(pb, memo->pb, (size_t)dw * 4u);
 			} else if (mdev_ce_rw_va(m, ch, pb_va, pb, (size_t)dw * 4u, false)) {
 				pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: pb read va=0x%llx dw=%u\n",
 						    m->vm_id, pb_va, dw);
@@ -1609,11 +1613,12 @@ rescan:
 					kvfree(pb);
 				ok_all = false;
 				break;
-			} else if (dw <= VGPU_CE_PB_MEMO_DW) {
+			} else if (memo) {
 				/* Taken before the scan, which may rewrite pb in place. */
-				memcpy(m->ce_pb_memo, pb, (size_t)dw * 4u);
-				memo_va = pb_va;
-				memo_dw = dw;
+				memcpy(memo->pb, pb, (size_t)dw * 4u);
+				memo->va = pb_va;
+				memo->dw = dw;
+				memo->scan = m->ce_pb_scan;
 			}
 			{
 				/* Reuse per-mdev scratch under chan_lock so clean pushbuffers avoid
@@ -2824,6 +2829,8 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			if (rsem.needed) {
 				u32 rtry, rmax = rsem.is_va_miss ? 1500u : 30u;
 				u32 mi;
+
+				mdev_db_sem_wait(m, true);
 				for (rtry = 0; rtry < rmax && !fatal_signal_pending(current); rtry++) {
 					u32 sv = 0;
 					if (!mdev_guest_mem_rw(m, rsem.pa, rsem.is_sys, &sv, 4, false) &&
@@ -2831,6 +2838,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 						break;
 					usleep_range(300, 600);
 				}
+				mdev_db_sem_wait(m, false);
 				if (rsem.miss_va_cnt > 0u) {
 					mutex_lock(&m->chan_lock);
 					for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {

@@ -20,6 +20,7 @@
  * real RTX 3090 VRAM inside `[slice.base .. slice.base + slice.size)`.
  */
 
+#include <linux/hash.h>
 #include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -167,7 +168,14 @@ struct gsprm_tx_hdr {
 };
 
 #define VGPU_CE_GPE_CHUNK  64u
-#define VGPU_CE_PB_MEMO_DW 64u
+#define VGPU_CE_PB_MEMO_DW 128u
+#define VGPU_CE_PB_MEMO_CNT 256u /* power of 2 */
+struct vgpu_ce_pb_memo {
+	u64 va;
+	u64 scan; /* the scan that read it, 0: empty */
+	u32 dw;
+	u32 pb[VGPU_CE_PB_MEMO_DW];
+};
 
 struct vgpu_mdev_type_desc {
 	struct mdev_type mtype;
@@ -211,6 +219,8 @@ struct vgpu_db_slot {
 	u64 done;       /* order number the handler has covered */
 	u64 late;       /* first unfinished one that its vCPU left, 0 if none */
 	u64 late_last;  /* and the last one */
+	struct task_struct *task; /* worker that runs the handler */
+	bool sem_wait;  /* it waits for a semaphore that another channel releases */
 };
 
 /* GPFIFO entries that passed a scan and that the GPU may not have fetched yet, with the
@@ -412,7 +422,8 @@ struct vgpu_rs_mdev {
 	u32 *ce_orig_scratch; /* reusable under chan_lock; avoids alloc on clean PBs (Astra R4) */
 	size_t ce_orig_scratch_dw;
 	u32 ce_gpe_buf[VGPU_CE_GPE_CHUNK * 2u]; /* chan_lock: GPFIFO entries read ahead by the CE scan */
-	u32 ce_pb_memo[VGPU_CE_PB_MEMO_DW];     /* chan_lock: last small pushbuffer of the running scan */
+	struct vgpu_ce_pb_memo *ce_pb_memo; /* chan_lock: small pushbuffers of the running scan, may be NULL */
+	u64 ce_pb_scan;                     /* chan_lock: number of that scan */
 	u64 rpc_count;
 	u8 *rpc_req_buf;
 	u8 *rpc_tx_host_buf;
@@ -950,6 +961,7 @@ void mdev_free_staged_pbs(struct list_head *pbs);
 bool mdev_commit_staged_pbs(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				   struct list_head *pbs);
 void mdev_bar1_map_clear(struct vgpu_rs_mdev *m);
+void mdev_db_sem_wait(struct vgpu_rs_mdev *m, bool on);
 void mdev_ce_journal_keep(struct vgpu_gpfifo_journal *j, u32 cnt);
 void mdev_ce_load_init_regs(const struct vgpu_guest_chan *ch,
 			    struct vgpu_ce_chan_regs *init_regs,

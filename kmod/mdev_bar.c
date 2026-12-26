@@ -840,6 +840,8 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		if (rsem.needed) {
 			u32 rtry, rmax = rsem.is_va_miss ? 1500u : 30u;
 			u32 mi;
+
+			mdev_db_sem_wait(m, true);
 			for (rtry = 0; rtry < rmax && !fatal_signal_pending(current); rtry++) {
 				u32 sv = 0;
 				if (!mdev_guest_mem_rw(m, rsem.pa, rsem.is_sys, &sv, 4, false) &&
@@ -847,6 +849,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 					break;
 				usleep_range(300, 600);
 			}
+			mdev_db_sem_wait(m, false);
 			if (rsem.miss_va_cnt > 0u) {
 				mutex_lock(&m->chan_lock);
 				for (ci = 0; ci < m->chan_hi_water; ci++) {
@@ -1308,10 +1311,26 @@ static bool mdev_db_late_before(struct vgpu_rs_mdev *m, const struct vgpu_db_slo
 	spin_lock(&m->db_slot_lock);
 	for (k = 0; k < ARRAY_SIZE(m->db_slots); k++)
 		if (&m->db_slots[k] != self && m->db_slots[k].late != 0ULL &&
-		    m->db_slots[k].late < seq)
+		    m->db_slots[k].late < seq && !m->db_slots[k].sem_wait)
 			late = true;
 	spin_unlock(&m->db_slot_lock);
 	return late;
+}
+
+/* The running doorbell starts or ends a wait for a semaphore. The doorbell that makes the
+ * GPU release it may come later, so neither the vCPU nor later doorbells may wait for
+ * this one meanwhile: that ended only with the timeout of the semaphore wait. */
+void mdev_db_sem_wait(struct vgpu_rs_mdev *m, bool on)
+{
+	u32 k;
+
+	spin_lock(&m->db_slot_lock);
+	for (k = 0; k < ARRAY_SIZE(m->db_slots); k++)
+		if (m->db_slots[k].task == current)
+			WRITE_ONCE(m->db_slots[k].sem_wait, on);
+	spin_unlock(&m->db_slot_lock);
+	if (on)
+		wake_up_all(&m->db_done_wq);
 }
 
 static void mdev_db_work_fn(struct work_struct *work)
@@ -1323,12 +1342,15 @@ static void mdev_db_work_fn(struct work_struct *work)
 	spin_lock(&m->db_slot_lock);
 	first = s->first;
 	req = s->req;
+	s->task = current;
 	spin_unlock(&m->db_slot_lock);
 	if (mdev_db_late_before(m, s, first))
 		(void)wait_event_timeout(m->db_done_wq, !mdev_db_late_before(m, s, first),
 					 msecs_to_jiffies(VGPU_DB_LATE_MS));
 	mdev_handle_doorbell(m, s->off, s->tok);
 	spin_lock(&m->db_slot_lock);
+	s->task = NULL;
+	WRITE_ONCE(s->sem_wait, false);
 	WRITE_ONCE(s->done, req);
 	if (s->late <= req)
 		s->late = s->late_last > req ? s->late_last : 0ULL;
@@ -1435,8 +1457,10 @@ static void mdev_queue_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 tok)
 		return;
 	}
 
-	if (wait_event_timeout(m->db_done_wq, READ_ONCE(s->done) >= req,
-			       msecs_to_jiffies(VGPU_DB_WAIT_MS)))
+	(void)wait_event_timeout(m->db_done_wq, READ_ONCE(s->done) >= req ||
+				 READ_ONCE(s->sem_wait),
+				 msecs_to_jiffies(VGPU_DB_WAIT_MS));
+	if (READ_ONCE(s->done) >= req)
 		return;
 	spin_lock(&m->db_slot_lock);
 	if (s->done < req) {

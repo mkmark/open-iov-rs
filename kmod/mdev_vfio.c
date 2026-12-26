@@ -1606,6 +1606,8 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	kvfree(m->ce_batch_state);
 	m->ce_batch_state = NULL;
 	kvfree(m->ce_orig_scratch);
+	kvfree(m->ce_pb_memo);
+	m->ce_pb_memo = NULL;
 	kvfree(m->bar1_4k_map);
 	m->bar1_4k_map = NULL;
 	kvfree(m->bar1_new_4k_map);
@@ -3806,6 +3808,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->bar1_scratch = kvzalloc(vgpu_bar1_scratch_size(), GFP_KERNEL);
 	m->vas_scratch = kvzalloc(vgpu_vas_scratch_size(), GFP_KERNEL);
 	m->ce_batch_state = kvzalloc(vgpu_ce_batch_size_v1(), GFP_KERNEL);
+	m->ce_pb_memo = kvcalloc(VGPU_CE_PB_MEMO_CNT, sizeof(*m->ce_pb_memo), GFP_KERNEL);
 	m->pin_ht = kvcalloc(VGPU_PIN_HT_SIZE, sizeof(*m->pin_ht), GFP_KERNEL);
 	m->pt_page_bloom = kvzalloc(VGPU_PT_MAP_BITS / 8u, GFP_KERNEL);
 	m->bar_pt_bloom = kvzalloc(VGPU_PT_MAP_BITS / 8u, GFP_KERNEL);
