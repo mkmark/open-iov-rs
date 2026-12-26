@@ -4,7 +4,7 @@
 # Subcommands:
 #   build [--rust-only|--kmod-only]   Build vgpu_rs_rust.o_shipped and vgpu_rs.ko
 #   load <bdf> [--unbind]             Reset PCI GPU, load vgpu_rs.ko, verify mdev types
-#   create <bdf> <1g|2g|4g|8g> [uuid] Create an mdev instance and show Verus FbHeap slice
+#   create <bdf> <1g|2g|4g|8g|<N>m> [uuid] Create an mdev instance and show Verus FbHeap slice
 #   remove <uuid>                     Remove an mdev cleanly (triggers physical VRAM scrub)
 #   status [bdf]                      Show module state, mdev inventory, and dmesg warnings
 #   unload <bdf> [--force]            Unload vgpu_rs and verify clean WPR2_HI=0x00000000 teardown
@@ -79,13 +79,15 @@ Commands:
       Build vgpu_rs_rust.o_shipped and/or vgpu_rs.ko.
       Respects KDIR if set in the environment.
 
-  load <bdf> [--unbind]
+  load <bdf> [--unbind] [vm_channels=64|128] [slice_mb=N]
       Verify GPU driver binding (vfio-pci or unbound; pass --unbind to release
       another driver), perform PCI function reset, load vgpu_rs.ko with
       hazard_ack=1 boot_gsp=1, and verify mdev_supported_types appear.
+      vm_channels=64 allows up to 32 VMs instead of 16 (Ampere only); each VM
+      then gets 64 channel IDs instead of 128. slice_mb=512 adds a pci-512m type.
 
-  create <bdf> <1g|2g|4g|8g> [uuid]
-      Create a pci-1g, pci-2g, pci-4g, or pci-8g mdev instance. Generates a UUID
+  create <bdf> <1g|2g|4g|8g|<N>m> [uuid]
+      Create a pci-1g, pci-2g, pci-4g, pci-8g, or slice_mb mdev instance. Generates a UUID
       via uuidgen if omitted. Prints the created sysfsdev path and Verus FbHeap slice.
 
   remove <uuid>
@@ -322,6 +324,7 @@ cmd_load() {
     require_root
     local raw_bdf=""
     local do_unbind=0
+    local mod_params=()
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -335,6 +338,10 @@ cmd_load() {
             -*)
                 die "Unknown load option '$1'."
                 ;;
+            vm_channels=*|slice_mb=*)
+                [[ "$1" =~ ^[a-z_]+=[0-9]+$ ]] || die "Invalid module parameter '$1' (expected a number)."
+                mod_params+=("$1")
+                ;;
             *)
                 if [[ -z "${raw_bdf}" ]]; then
                     raw_bdf="$1"
@@ -346,7 +353,7 @@ cmd_load() {
         shift
     done
 
-    [[ -n "${raw_bdf}" ]] || die "Usage: vgpu-rs-ctl.sh load <bdf> [--unbind]"
+    [[ -n "${raw_bdf}" ]] || die "Usage: vgpu-rs-ctl.sh load <bdf> [--unbind] [vm_channels=N] [slice_mb=N]"
     local bdf
     bdf="$(normalize_bdf "${raw_bdf}")"
     local pci_dev="/sys/bus/pci/devices/${bdf}"
@@ -399,11 +406,11 @@ cmd_load() {
     mark="$(dmesg_line_count)"
 
     if [[ -f "${KO_FILE}" ]]; then
-        info "Loading ${KO_FILE} (bdf=${bdf} hazard_ack=1 boot_gsp=1)..."
-        insmod "${KO_FILE}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1 ${VGPU_RS_EXTRA:-}
+        info "Loading ${KO_FILE} (bdf=${bdf} hazard_ack=1 boot_gsp=1 ${mod_params[*]})..."
+        insmod "${KO_FILE}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1 "${mod_params[@]}" ${VGPU_RS_EXTRA:-}
     else
-        info "Loading installed module ${MOD_NAME} via modprobe (bdf=${bdf} hazard_ack=1 boot_gsp=1)..."
-        modprobe "${MOD_NAME}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1 ${VGPU_RS_EXTRA:-}
+        info "Loading installed module ${MOD_NAME} via modprobe (bdf=${bdf} hazard_ack=1 boot_gsp=1 ${mod_params[*]})..."
+        modprobe "${MOD_NAME}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1 "${mod_params[@]}" ${VGPU_RS_EXTRA:-}
     fi
 
     # Verify mdev_supported_types appear.
@@ -431,7 +438,7 @@ cmd_load() {
     fi
 
     info "Loaded ${MOD_NAME} on ${bdf}; available mdev types:"
-    for t in pci-1g pci-2g pci-4g pci-8g; do
+    for t in $(list_mdev_types "${types_dir}"); do
         local avail desc
         avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
         desc="$(tr '\n' ' ' < "${types_dir}/${t}/description" 2>/dev/null || true)"
@@ -439,9 +446,18 @@ cmd_load() {
     done
 }
 
+# Print the mdev type names under $1, smallest slice first.
+list_mdev_types() {
+    local d
+    for d in "$1"/pci-*m "$1"/pci-*g; do
+        [[ -d "${d}" ]] && basename "${d}"
+    done
+    return 0
+}
+
 cmd_create() {
     require_root
-    [[ $# -ge 2 && $# -le 3 ]] || die "Usage: vgpu-rs-ctl.sh create <bdf> <1g|2g|4g|8g> [uuid]"
+    [[ $# -ge 2 && $# -le 3 ]] || die "Usage: vgpu-rs-ctl.sh create <bdf> <1g|2g|4g|8g|<N>m> [uuid]"
 
     local bdf profile mtype uuid
     bdf="$(normalize_bdf "$1")"
@@ -451,7 +467,11 @@ cmd_create() {
         2g|pci-2g) mtype="pci-2g" ;;
         4g|pci-4g) mtype="pci-4g" ;;
         8g|pci-8g) mtype="pci-8g" ;;
-        *) die "Invalid profile '${profile}' (expected 1g, 2g, 4g, or 8g)." ;;
+        *)
+            [[ "${profile}" =~ ^(pci-)?([0-9]+m)$ ]] ||
+                die "Invalid profile '${profile}' (expected 1g, 2g, 4g, 8g, or the slice_mb type such as 512m)."
+            mtype="pci-${BASH_REMATCH[2]}"
+            ;;
     esac
 
     if [[ $# -eq 3 ]]; then
@@ -555,7 +575,7 @@ cmd_status() {
     if [[ -n "${bdf}" && -d "/sys/bus/pci/devices/${bdf}/mdev_supported_types" ]]; then
         local types_dir="/sys/bus/pci/devices/${bdf}/mdev_supported_types"
         local t
-        for t in pci-1g pci-2g pci-4g pci-8g; do
+        for t in $(list_mdev_types "${types_dir}"); do
             if [[ -d "${types_dir}/${t}" ]]; then
                 local avail desc
                 avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"

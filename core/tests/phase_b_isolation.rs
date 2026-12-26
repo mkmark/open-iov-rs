@@ -583,3 +583,49 @@ fn release_zero_fb_happy_path_and_quarantine() {
     assert_eq!(bad.state, ReleaseState::Quarantined);
     assert_ne!(bad.state, ReleaseState::Scrubbed);
 }
+
+#[test]
+fn channel_banks_fit_hardware_and_stay_disjoint() {
+    use vgpu_core::rpc_med::{HOST_CHANNELS, remap_chan_chid, remap_chan_upg};
+    for bank in [64u32, 128] {
+        let max_vms = HOST_CHANNELS / bank;
+        let mut seen = vec![false; HOST_CHANNELS as usize];
+        for vm in 1..=max_vms {
+            for chid in 0..bank {
+                let Some((host, _)) = remap_chan_chid(chid, vm, bank) else {
+                    panic!("vm {vm} chid {chid} refused");
+                };
+                assert!(!core::mem::replace(&mut seen[host as usize], true));
+                // The USERD page remap in the channel flags selects the same channel.
+                let flags = 0x0020_0000 | ((chid / 8) << 12) | ((chid % 8) << 8);
+                let Some((hf, _)) = remap_chan_upg(flags, vm, bank) else {
+                    panic!("vm {vm} flags {flags:#x} refused");
+                };
+                assert_eq!(((hf >> 12) & 0x1ff) * 8 + ((hf >> 8) & 7), host);
+            }
+            assert_eq!(remap_chan_chid(bank, vm, bank), None);
+            assert_eq!(remap_chan_upg(0x0020_0000 | ((bank / 8) << 12), vm, bank), None);
+            assert_eq!(remap_chan_chid(u32::MAX, vm, bank), Some((u32::MAX, false)));
+        }
+        assert!(seen.iter().all(|s| *s));
+        assert_eq!(remap_chan_chid(0, max_vms + 1, bank), None);
+        assert_eq!(remap_chan_upg(0x0020_0000, max_vms + 1, bank), None);
+        assert_eq!(remap_chan_chid(0, 0, bank), None);
+    }
+    for bad in [0u32, 1, 32, 96, 256, u32::MAX] {
+        assert_eq!(remap_chan_chid(0, 1, bad), None);
+        assert_eq!(remap_chan_upg(0x0020_0000, 1, bad), None);
+    }
+}
+
+#[test]
+fn every_vm_handle_prefix_is_foreign() {
+    use vgpu_core::allowlist::is_foreign_root_handle;
+    use vgpu_core::fbheap::MAX_SLICES;
+    use vgpu_core::rpc_med::validate_guest_root_alloc_handle;
+    for vm in (1u32..).take(MAX_SLICES) {
+        let gh = (0xc1a0_0000 + (vm << 16)) | 1;
+        assert!(is_foreign_root_handle(gh, false, 0xc1d0_0001, false));
+        assert_eq!(validate_guest_root_alloc_handle(gh, 0xc1a1_0000, false), None);
+    }
+}

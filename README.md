@@ -228,6 +228,8 @@ Use [`scripts/vgpu-rs-ctl.sh`](scripts/vgpu-rs-ctl.sh) to build and manage eithe
 
 # 3. Reset the GPU, load vgpu_rs.ko (boot_gsp=1), and verify pci-1g/2g/4g/8g types
 sudo ./scripts/vgpu-rs-ctl.sh load 0000:81:00.0
+#    For many small VMs on Ampere: up to 32 VMs, 64 channel IDs each, plus a pci-512m type
+#    sudo ./scripts/vgpu-rs-ctl.sh load 0000:81:00.0 vm_channels=64 slice_mb=512
 
 # 4. Create an 8 GiB (or 4 GiB) mdev slice and print its sysfsdev path + Verus FbHeap slice
 sudo ./scripts/vgpu-rs-ctl.sh create 0000:81:00.0 8g

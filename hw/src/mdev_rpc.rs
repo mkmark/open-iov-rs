@@ -64,6 +64,8 @@ pub const RPC_MAX_CHAN_INSTS: usize = 256;
 pub struct RpcVmCfg {
     pub profile: SupportedProfile,
     pub vm_id: u32,
+    /// Channel IDs in this VM's bank (64 or 128).
+    pub vm_channels: u32,
     pub handle_prefix: u32,
     pub slice: VramSlice,
     pub guest_bar1_bytes: u64,
@@ -1066,7 +1068,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
                     k = k.saturating_add(1);
                 }
 
-                let Some((remapped_cflags, _)) = remap_chan_upg(saved_cflags, cfg.vm_id) else {
+                let Some((remapped_cflags, _)) = remap_chan_upg(saved_cflags, cfg.vm_id, cfg.vm_channels) else {
                     ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
                     return;
                 };
@@ -1873,7 +1875,7 @@ fn handle_rm_control<O: RpcMedOps>(
         if saved_p_chc != 0 {
             let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(12), rh2);
         }
-        let Some((host_chid, chid_patched)) = remap_chan_chid(saved_p_chid, cfg.vm_id) else {
+        let Some((host_chid, chid_patched)) = remap_chan_chid(saved_p_chid, cfg.vm_id, cfg.vm_channels) else {
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
             return;
         };
@@ -2177,7 +2179,7 @@ fn handle_rm_control<O: RpcMedOps>(
             if bchc != 0 {
                 let _ = wr_u32(tx_slice, def_body.saturating_add(12), r2);
             }
-            let Some((h_chid, patched)) = remap_chan_chid(bchid, cfg.vm_id) else {
+            let Some((h_chid, patched)) = remap_chan_chid(bchid, cfg.vm_id, cfg.vm_channels) else {
                 ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                 return;
             };
@@ -3032,6 +3034,7 @@ mod tests {
         RpcVmCfg {
             profile: SupportedProfile::Ga102Rtx3090,
             vm_id: 2,
+            vm_channels: 128,
             handle_prefix: 0xc1a2_0000,
             slice: VramSlice {
                 base: 0x1_0000_0000,
@@ -3887,6 +3890,7 @@ mod tests {
         let cfg = RpcVmCfg {
             profile: SupportedProfile::Ga102Rtx3090,
             vm_id: 1,
+            vm_channels: 128,
             handle_prefix: 0xc1a1_0000,
             slice: VramSlice { base: 0x1000_0000, size: 0x4000_0000 },
             guest_bar1_bytes: 256 << 20,
@@ -4337,6 +4341,7 @@ mod tests {
 
         let cfg = RpcVmCfg {
             vm_id: 1,
+            vm_channels: 128,
             handle_prefix: 0x1000_0000,
             slice: VramSlice { base: 0, size: 0 },
             guest_bar1_bytes: 0,
@@ -4443,6 +4448,7 @@ mod tests {
         //    while 32 MiB SYSMEM (0x81) remains rejected by ALLOC_MEM_MAX_PAGES.
         let cfg_fb = RpcVmCfg {
             vm_id: 1,
+            vm_channels: 128,
             handle_prefix: 0x1000_0000,
             slice: VramSlice { base: 0x4000_0000, size: 0x0400_0000 }, // 64 MiB
             guest_bar1_bytes: 0x1000_0000,

@@ -53,7 +53,8 @@ Operator guide for building, deploying, verifying, and operating **`open-iov-lab
 | **GSP Firmware** | NVIDIA `570.144` under `/lib/firmware/nvidia/ga102/gsp/` (`gsp-570.144.bin`, `bootloader-570.144.bin`, `booter_load-570.144.bin`, `booter_unload-570.144.bin`) or `/lib/firmware/nvidia/gb202/gsp/` (`gsp-570.144.bin`, `bootloader-570.144.bin`, `fmc-570.144.bin`) |
 | **Host Kernel** | Linux `>= 6.13` (tested on Linux `7.0` Proxmox VE & Ubuntu `x86_64`) with IOMMU (`intel_iommu=on` / `amd_iommu=on`), `vfio`, `vfio_iommu_type1`, and `mdev` |
 | **Guest Driver** | Unmodified NVIDIA Linux `570.144` (GA102 & GB202); unmodified Windows Server 2022 WDDM `572.83` (GA102 only) |
-| **mdev Profiles** | `pci-1g`, `pci-2g`, `pci-4g`, `pci-8g` (fixed contiguous 2 MiB-aligned real VRAM slices) |
+| **mdev Profiles** | `pci-1g`, `pci-2g`, `pci-4g`, `pci-8g` (fixed contiguous 2 MiB-aligned real VRAM slices); `slice_mb=N` adds `pci-<N>m` |
+| **VM limit** | `vm_channels=128` (default): 16 VMs. `vm_channels=64` (Ampere only, not hardware-tested): 32 VMs, but a guest that needs more than 64 channels on one runlist fails to allocate them, and VMs beyond the 24 ReBAR slots use trapped BAR1. Both parameters are fixed at module load |
 
 > **Hardware-verified baseline (RTX 3090, `570.144`, Proxmox Linux 7.0):** Up to **4 concurrent KVM VMs** (`pci-4g` × 4, `16 GiB` disjoint VRAM) and **2 concurrent VMs** (`pci-8g` × 2) running heterogeneous workloads simultaneously — **CUDA 3D 4×SSAA Raytracer** (`1,661 FPS`) + **cuBLAS Tensor Cores** (`140.7 TF`), **Google Chrome WebGL 2.0**, **Vulkan 1.4.303** (`211.2 GB/s`, `0` errs) + **OpenGL 4.6** (`19,050 FPS`), and **NVENC 13.0** + **3-Process CUDA** + **128 MiB Pinned PCIe DMA** (`24.13 GB/s`) — with **0 Xids**, **0 MMU faults**, **0 IOMMU faults**, **5/5 live adversarial isolation tests passing**, **97.7%–101.0% of direct VFIO passthrough compute/bandwidth/DMA performance**, and clean `WPR2_HI=0x00000000` teardown.
 

@@ -42,6 +42,8 @@ pub struct VgpuRpcVmCfgC {
     pub rusd_dma: u64,
     pub has_rusd: u32,
     pub profile_id: u32,
+    pub vm_channels: u32,
+    pub pad: u32,
 }
 
 #[repr(C)]
@@ -844,6 +846,7 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v2(
     let vm_cfg = RpcVmCfg {
         profile,
         vm_id: c_cfg.vm_id,
+        vm_channels: c_cfg.vm_channels,
         handle_prefix: c_cfg.handle_prefix,
         slice: VramSlice {
             base: c_cfg.slice_base,

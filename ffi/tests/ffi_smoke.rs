@@ -1283,6 +1283,8 @@ fn ffi_inst_cnt_cap_256_and_bar1_v3_ept_abi() {
             rusd_dma: 0,
             has_rusd: 0,
             profile_id: VGPU_CHIP_PROFILE_NONE, // returns VGPU_ERR_DENIED once inst_cap & ops pass!
+            vm_channels: 128,
+            pad: 0,
         };
         let rpc_ops = VgpuRpcMedOpsC {
             ctx: ptr::null_mut(),

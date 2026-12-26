@@ -907,7 +907,7 @@ fn prove_bar1_layout_v1_forced_fallback_and_slot_overflow() {
 fn prove_policy_roles_and_unknowns() {
     let gh: u32 = kani::any();
     let pfx = gh & 0xffff_0000;
-    if (pfx >= 0xc1a1_0000 && pfx <= 0xc1b8_0000) || (pfx >= 0xc1d1_0000 && pfx <= 0xc1df_0000) {
+    if (pfx >= 0xc1a1_0000 && pfx <= 0xc1c0_0000) || (pfx >= 0xc1d1_0000 && pfx <= 0xc1df_0000) {
         assert_eq!(vgpu_policy_foreign_root_v1(gh, 0, 0xc1d0_0001, 1), 1);
     }
     assert_eq!(vgpu_policy_foreign_root_v1(0xc1d0_0001, 0, 0xc1d0_0001, 0), 1);
@@ -1998,6 +1998,8 @@ fn prove_mdev_handle_rpc_v2_abi_and_fail_closed() {
         rusd_dma: 0,
         has_rusd: 0,
         profile_id: VGPU_CHIP_PROFILE_GA102_RTX3090,
+        vm_channels: 128,
+        pad: 0,
     };
     let mut insts = [0u64; 256];
     let req = [0u8; 32];
@@ -2609,7 +2611,7 @@ fn prove_tokenmap_storage_and_purge_isolation() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn prove_fbheap_ffi_init_build_and_avail() {
     assert_eq!(vgpu_fbheap_storage_size(), size_of::<VgpuFbHeap>());
     unsafe {
@@ -2628,7 +2630,7 @@ fn prove_fbheap_ffi_init_build_and_avail() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn prove_fbheap_ffi_scrub_and_avail() {
     unsafe {
         let mut h = VgpuFbHeap::built_for_kani();
@@ -2653,7 +2655,7 @@ fn prove_fbheap_ffi_scrub_and_avail() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn prove_fbheap_ffi_alloc_and_in_slice() {
     unsafe {
         assert_eq!(vgpu_fbheap_in_slice(ptr::null(), ptr::null(), 0, 4096), 0);
@@ -2684,7 +2686,7 @@ fn prove_fbheap_ffi_alloc_and_in_slice() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn prove_fbheap_ffi_release_slice() {
     unsafe {
         let (mut h, sh) = VgpuFbHeap::assigned_for_kani();

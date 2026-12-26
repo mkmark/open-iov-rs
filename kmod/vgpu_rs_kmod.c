@@ -3462,6 +3462,11 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	d->chip = cinfo;
 	d->chip_detected = true;
 
+	/* Refuse bad vm_channels / slice_mb before changing any GPU state. */
+	rc = vgpu_rs_mdev_check_params(d);
+	if (rc)
+		return rc;
+
 	/* Only an accepted descriptor with ReBAR support temporarily disables PCI
 	 * memory decoding to expand BAR1; 0FB SoC GPUs stay enabled continuously. */
 	if (d->chip.supports_rebar_bar1) {

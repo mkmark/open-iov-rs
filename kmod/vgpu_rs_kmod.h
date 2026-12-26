@@ -212,7 +212,9 @@ struct vgpu_rs_dev {
 	struct mutex mdev_lock;
 	struct list_head mdev_list;
 	u32 next_vm_id;
-	unsigned long vm_id_bitmap;     /* recycled VM IDs 1..24 (bits 0..23) */
+	unsigned long vm_id_bitmap;     /* recycled VM IDs 1..max_vms (bit = vm_id - 1) */
+	u32 vm_channels;                /* channel IDs per VM; fixed at load */
+	u32 max_vms;                    /* VGPU_HOST_CHANNELS / vm_channels */
 	unsigned long bar1_slot_bitmap; /* Phase C EPT BAR1 slots (up to 24 bits) */
 	u64 next_generation;
 
@@ -276,6 +278,7 @@ int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_siblings_drained);
 
 /* VFIO-mdev lifecycle implemented in vgpu_rs_mdev.c */
+int vgpu_rs_mdev_check_params(struct vgpu_rs_dev *d);
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_release_golden(struct vgpu_rs_dev *d, bool hw_stopped_clean);

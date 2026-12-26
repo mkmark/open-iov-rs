@@ -12,6 +12,14 @@ bool vgpu_gb202_bar1_ept = true;
 module_param_named(gb202_bar1_ept, vgpu_gb202_bar1_ept, bool, 0444);
 MODULE_PARM_DESC(gb202_bar1_ept, "Expose sparse [8M..248M) native ReBAR EPT BAR1 on GB202 (set 0 for fully trapped BAR1 fallback; default 1)");
 
+static unsigned int vm_channels = 128;
+module_param(vm_channels, uint, 0444);
+MODULE_PARM_DESC(vm_channels, "Channel IDs reserved per VM: 128 (up to 16 VMs) or 64 (up to 32 VMs, Ampere only) (default 128)");
+
+static unsigned int slice_mb;
+module_param(slice_mb, uint, 0444);
+MODULE_PARM_DESC(slice_mb, "Add an mdev type '<slice_mb>m' with this VRAM slice size in MiB: even, at least 512 (default 0: none)");
+
 static struct vgpu_rs_dev *g_mdev_parent_dev;
 /* -------------------------------------------------------------------------
  * mdev type definitions (1/2/4/8 GiB real VRAM slices, bounded by FbHeap)
@@ -19,7 +27,12 @@ static struct vgpu_rs_dev *g_mdev_parent_dev;
 
 #define VGPU_MDEV_MAX_VMS VGPU_FBHEAP_MAX_SLICES
 
-static struct vgpu_mdev_type_desc g_mdev_types[4] = {
+/* The last entry is the optional slice_mb type; it is registered only when set. */
+#define VGPU_MDEV_NR_FIXED_TYPES 4u
+static char g_custom_type_name[16];
+static char g_custom_pretty_name[64];
+
+static struct vgpu_mdev_type_desc g_mdev_types[VGPU_MDEV_NR_FIXED_TYPES + 1u] = {
 	{
 		.mtype = {
 			.sysfs_name = "1g",
@@ -52,13 +65,20 @@ static struct vgpu_mdev_type_desc g_mdev_types[4] = {
 		.vram_bytes = 8ULL << 30,
 		.max_instances = 2,
 	},
+	{
+		.mtype = {
+			.sysfs_name = g_custom_type_name,
+			.pretty_name = g_custom_pretty_name,
+		},
+	},
 };
 
-static struct mdev_type *g_mdev_type_ptrs[4] = {
+static struct mdev_type *g_mdev_type_ptrs[VGPU_MDEV_NR_FIXED_TYPES + 1u] = {
 	&g_mdev_types[0].mtype,
 	&g_mdev_types[1].mtype,
 	&g_mdev_types[2].mtype,
 	&g_mdev_types[3].mtype,
+	&g_mdev_types[4].mtype,
 };
 
 /* -------------------------------------------------------------------------
@@ -3667,7 +3687,7 @@ static unsigned int vgpu_mdev_get_available(struct mdev_type *mtype)
 	mutex_unlock(&d->mdev_lock);
 
 	if (dev_is_zero_fb(d)) {
-		heap_avail = VGPU_MDEV_MAX_VMS;
+		heap_avail = d->max_vms;
 	} else {
 		mutex_lock(&d->heap_lock);
 		if (d->fbheap)
@@ -3676,7 +3696,7 @@ static unsigned int vgpu_mdev_get_available(struct mdev_type *mtype)
 	}
 
 	type_rem = active_type >= td->max_instances ? 0u : td->max_instances - active_type;
-	slot_rem_vm = used_vm_ids >= VGPU_MDEV_MAX_VMS ? 0u : VGPU_MDEV_MAX_VMS - used_vm_ids;
+	slot_rem_vm = used_vm_ids >= d->max_vms ? 0u : d->max_vms - used_vm_ids;
 	return min3(type_rem, slot_rem_vm, heap_avail);
 }
 
@@ -3840,9 +3860,9 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 		goto err_put;
 	}
 	{
-		unsigned long bit = find_first_zero_bit(&d->vm_id_bitmap, VGPU_MDEV_MAX_VMS);
+		unsigned long bit = find_first_zero_bit(&d->vm_id_bitmap, d->max_vms);
 		unsigned long bslot;
-		if (bit >= VGPU_MDEV_MAX_VMS) {
+		if (bit >= d->max_vms) {
 			mutex_unlock(&d->mdev_lock);
 			rc = -ENOSPC;
 			goto err_put;
@@ -4176,6 +4196,30 @@ static int mdev_test_reclaim_suppressed_quarantine(void *ctx)
 }
 #endif
 
+/* Validate vm_channels and slice_mb for the detected chip and publish the VM limit. */
+int vgpu_rs_mdev_check_params(struct vgpu_rs_dev *d)
+{
+	if (vm_channels != 64u && vm_channels != 128u) {
+		pr_err("vgpu_rs: vm_channels=%u is not 64 or 128\n", vm_channels);
+		return -EINVAL;
+	}
+	/* More than 16 VMs relies on per-family limits checked only for Ampere. */
+	if (vm_channels != 128u && d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090) {
+		pr_err("vgpu_rs: vm_channels=%u is supported only on Ampere GPUs\n", vm_channels);
+		return -EINVAL;
+	}
+	if (slice_mb && (dev_is_zero_fb(d) || slice_mb < 512u || (slice_mb & 1u))) {
+		pr_err("vgpu_rs: slice_mb=%u needs a GPU with its own VRAM and an even size of at least 512\n",
+		       slice_mb);
+		return -EINVAL;
+	}
+	BUILD_BUG_ON(VGPU_HOST_CHANNELS / 64u > VGPU_MDEV_MAX_VMS);
+	BUILD_BUG_ON(VGPU_MDEV_MAX_VMS > BITS_PER_LONG);
+	d->vm_channels = vm_channels;
+	d->max_vms = VGPU_HOST_CHANNELS / vm_channels;
+	return 0;
+}
+
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 {
 	int rc;
@@ -4195,16 +4239,16 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 	if (d->chip.profile_id == VGPU_PROFILE_GB10_DGX_SPARK) {
 		g_mdev_types[0].mtype.pretty_name = "DGX Spark GB10 Unified vGPU 0FB (Verus-verified)";
 		g_mdev_types[0].vram_bytes = 0ULL;
-		g_mdev_types[0].max_instances = VGPU_MDEV_MAX_VMS;
+		g_mdev_types[0].max_instances = d->max_vms;
 		g_mdev_types[1].mtype.pretty_name = "DGX Spark GB10 Unified vGPU 0FB (Verus-verified)";
 		g_mdev_types[1].vram_bytes = 0ULL;
-		g_mdev_types[1].max_instances = VGPU_MDEV_MAX_VMS;
+		g_mdev_types[1].max_instances = d->max_vms;
 		g_mdev_types[2].mtype.pretty_name = "DGX Spark GB10 Unified vGPU 0FB (Verus-verified)";
 		g_mdev_types[2].vram_bytes = 0ULL;
-		g_mdev_types[2].max_instances = VGPU_MDEV_MAX_VMS;
+		g_mdev_types[2].max_instances = d->max_vms;
 		g_mdev_types[3].mtype.pretty_name = "DGX Spark GB10 Unified vGPU 0FB (Verus-verified)";
 		g_mdev_types[3].vram_bytes = 0ULL;
-		g_mdev_types[3].max_instances = VGPU_MDEV_MAX_VMS;
+		g_mdev_types[3].max_instances = d->max_vms;
 	} else {
 		static const u64 slice_sizes[4] = {
 			1ULL << 30, 2ULL << 30, 4ULL << 30, 8ULL << 30
@@ -4284,7 +4328,17 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 			g_mdev_types[i].mtype.pretty_name = names[i];
 			g_mdev_types[i].vram_bytes = slice_sizes[i];
 			g_mdev_types[i].max_instances =
-				(u32)min_t(u64, VGPU_FBHEAP_MAX_SLICES, cnt);
+				(u32)min_t(u64, d->max_vms, cnt);
+		}
+		if (slice_mb) {
+			struct vgpu_mdev_type_desc *td = &g_mdev_types[VGPU_MDEV_NR_FIXED_TYPES];
+
+			td->vram_bytes = (u64)slice_mb << 20;
+			td->max_instances = (u32)min_t(u64, d->max_vms, usable / td->vram_bytes);
+			snprintf(g_custom_type_name, sizeof(g_custom_type_name), "%um", slice_mb);
+			snprintf(g_custom_pretty_name, sizeof(g_custom_pretty_name),
+				 "NVIDIA %s %uMiB VRAM Slice (Verus-verified)",
+				 vgpu_chip_die_name(d->chip.chip_id), slice_mb);
 		}
 	}
 	mutex_lock(&g_singleton_lock);
@@ -4314,7 +4368,8 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 
 	rc = mdev_register_parent(&d->mdev_parent, &d->pdev->dev,
 				  &vgpu_rs_mdev_driver,
-				  g_mdev_type_ptrs, ARRAY_SIZE(g_mdev_type_ptrs));
+				  g_mdev_type_ptrs,
+				  VGPU_MDEV_NR_FIXED_TYPES + (slice_mb ? 1u : 0u));
 	if (rc) {
 		pr_err("vgpu_rs: mdev_register_parent FAILED rc=%d\n", rc);
 		mdev_unregister_driver(&vgpu_rs_mdev_driver);
@@ -4326,11 +4381,14 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 #ifdef VGPU_FAULT_TEST
 	vgpu_fault_test_set_reclaim_cb(mdev_test_reclaim_suppressed_quarantine, d);
 #endif
-	pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (chip=%s types: 1g x%u, 2g x%u, 4g x%u, 8g x%u; max %u VMs)\n",
+	pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (chip=%s types: 1g x%u, 2g x%u, 4g x%u, 8g x%u; max %u VMs, %u channels each)\n",
 		pci_name(d->pdev), vgpu_chip_die_name(d->chip.chip_id),
 		g_mdev_types[0].max_instances, g_mdev_types[1].max_instances,
 		g_mdev_types[2].max_instances, g_mdev_types[3].max_instances,
-		VGPU_MDEV_MAX_VMS);
+		d->max_vms, d->vm_channels);
+	if (slice_mb)
+		pr_info("vgpu_rs: mdev type %s x%u\n", g_custom_type_name,
+			g_mdev_types[VGPU_MDEV_NR_FIXED_TYPES].max_instances);
 	return 0;
 }
 

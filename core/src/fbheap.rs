@@ -42,7 +42,7 @@ pub const BLOCK_SIZE: u64 = WIN_2M;
 /// Maximum number of 2 MiB blocks under GMMU VER2 25-bit `ADDRESS_VID` (`2^37 / 2^21`).
 pub const MAX_BLOCKS: u32 = 0x1_0000;
 /// Fixed capacity of the per-VM live slice table.
-pub const MAX_SLICES: usize = 16;
+pub const MAX_SLICES: usize = 32;
 /// Fixed capacity of concurrent in-flight scrub operations.
 pub const MAX_SCRUB_OPS: usize = 8;
 /// Fixed capacity of the GSP-RM FBMEM allocation ledger.

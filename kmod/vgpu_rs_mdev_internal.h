@@ -83,7 +83,8 @@
 #define VGPU_GB202_BAR1_TRAP_SUFFIX     (8ULL << 20)
 #define VGPU_MDEV_BAR3_SIZE             (32ULL << 20)
 #define VGPU_MDEV_MAX_CHANS             256u
-#define VGPU_FBHEAP_MAX_SLICES          16u
+#define VGPU_FBHEAP_MAX_SLICES          32u  /* fbheap::MAX_SLICES */
+#define VGPU_HOST_CHANNELS              2048u /* rpc_med::HOST_CHANNELS */
 #define VGPU_MDEV_CFG_SIZE         4096u
 #define VGPU_MDEV_MAX_IRQS         32u
 #define VGPU_MDEV_MAX_IRQS_GB20B   9u

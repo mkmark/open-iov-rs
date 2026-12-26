@@ -1145,6 +1145,8 @@ struct vgpu_rpc_vm_cfg {
     uint64_t rusd_dma;
     uint32_t has_rusd;
     uint32_t profile_id;
+    uint32_t vm_channels; /* channel IDs per VM: 64 or 128 */
+    uint32_t pad;
 };
 
 struct vgpu_chan_shadow_prep {

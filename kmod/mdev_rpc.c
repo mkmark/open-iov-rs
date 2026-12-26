@@ -1000,7 +1000,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 		 * On TU102 (async LCE runlists 8..10) and GB202, leave unbound until the first doorbell so the
 		 * hardware-selected runlist is bound & locked via vgpu_profile_engine_runlist_v1. */
 		u32 guest_chid = (((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u);
-		u32 vm_chid_off = (m->vm_id > 1u) ? ((m->vm_id - 1u) * 128u) : 0u;
+		u32 vm_chid_off = (m->vm_id > 1u) ? ((m->vm_id - 1u) * m->parent->vm_channels) : 0u;
 		u32 guest_tok = 0x00010000u | (guest_chid & 0xffffu);
 		u32 host_tok = 0x00010000u | ((guest_chid + vm_chid_off) & 0xffffu);
 		int irc;
@@ -2948,6 +2948,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		.rusd_dma = (u64)d->rusd_dma,
 		.has_rusd = d->rusd_va ? 1u : 0u,
 		.profile_id = d && d->chip_detected ? d->chip.profile_id : VGPU_PROFILE_NONE,
+		.vm_channels = d->vm_channels,
 	};
 	struct vgpu_rpc_med_ops ops = {
 		.ctx = m,
@@ -3529,7 +3530,7 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 }
 
 static DEFINE_SPINLOCK(g_nonstall_lock);
-static struct vgpu_rs_mdev *g_active_mdevs[32];
+static struct vgpu_rs_mdev *g_active_mdevs[VGPU_FBHEAP_MAX_SLICES + 1u]; /* indexed by vm_id (1-based) */
 
 /* Send the MSI-X that mdev_poll_phys_nonstall_irqs() held back if LEAF[0..1] is
  * still pending: the guest cleared only the bits it had read. Called when the
