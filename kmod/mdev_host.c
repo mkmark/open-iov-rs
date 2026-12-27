@@ -12,7 +12,7 @@
  *    six small functions of nvidia.ko, and kprobes send those to the BAR0 emulation.
  *  - BAR1 and BAR3 (BAR2 in RM) lie in the BAR1 slot of the client. The GPU translates
  *    them through the mirrored tables. BAR0 lies behind them: scratch VRAM, for the few
- *    accesses that do not come from RM.
+ *    accesses that do not go through those functions.
  *  - Doorbells of UVM and of user space are such accesses. They leave a token in the
  *    scratch page, which a thread polls.
  *  - Memory. The DMA addresses the driver gets are physical addresses. The client may
@@ -52,6 +52,10 @@ MODULE_PARM_DESC(host_vram_mb, "Give the host a share of the GPU with this much 
 #define HOST_BAR3_OFF        VGPU_HOST_BAR1_SIZE
 #define HOST_BAR0_OFF        (HOST_BAR3_OFF + VGPU_MDEV_BAR3_SIZE)
 
+/* Replayable faults and access counters: UVM reads GET and PUT here. The share gets no
+ * such faults, and zero in both means that the buffers are empty. */
+#define HOST_FAULT_OFF       0x00b83000u
+
 /* NVC361 usermode page: doorbell and PTIMER */
 #define HOST_USERMODE_OFF    0x00bb0000u
 #define HOST_DB_REG          0x90u
@@ -65,6 +69,9 @@ MODULE_PARM_DESC(host_vram_mb, "Give the host a share of the GPU with this much 
 #define HOST_PT_USERMODE     (VGPU_HOST_GUEST_SLOTS + 1u)
 #define HOST_PAGE_REST       (VGPU_HOST_GUEST_SLOTS + 2u)
 #define HOST_PAGE_USERMODE   (VGPU_HOST_GUEST_SLOTS + 3u)
+#define HOST_PT_ID           (VGPU_HOST_GUEST_SLOTS + 4u)
+#define HOST_PAGE_ID         (VGPU_HOST_GUEST_SLOTS + 5u)
+#define HOST_PAGE_FAULT      (VGPU_HOST_GUEST_SLOTS + 6u)
 
 /* Freed DMA mappings are revoked in batches: each batch costs a GPU TLB flush. */
 #define HOST_UNMAP_DELAY_MS  50u
@@ -877,42 +884,72 @@ static u64 host_pt_page(const struct vgpu_bar1_slot *bslot, u32 idx)
 /* PD0 entry (its PT_SMALL half) for 2 MiB block `k` of BAR0 */
 u64 mdev_host_bar0_pde(const struct vgpu_bar1_slot *bslot, u32 k)
 {
-	u64 pt = host_pt_page(bslot, k == (HOST_USERMODE_OFF >> 21) ? HOST_PT_USERMODE
-								    : HOST_PT_REST);
+	BUILD_BUG_ON(HOST_USERMODE_OFF >> 21 != HOST_FAULT_OFF >> 21);
+	return ((host_pt_page(bslot, k == 0u ? HOST_PT_ID
+					: k == (HOST_USERMODE_OFF >> 21) ? HOST_PT_USERMODE
+									 : HOST_PT_REST) >> 4) &
+		0x000fffffffffff00ULL) | 0x02ULL;
+}
 
-	return ((pt >> 4) & 0x000fffffffffff00ULL) | 0x02ULL;
+static int host_put_page(struct vgpu_host_share *hs, const struct vgpu_bar1_slot *bslot,
+			 u32 idx, void *buf)
+{
+	return vgpu_rs_phys_vram_rw(hs->d, host_pt_page(bslot, idx), buf, 4096, true);
+}
+
+/* Write a table that maps the pages of a 2 MiB block to HOST_PAGE_REST, but those at the
+ * BAR0 offsets off[] to the pages page[]. */
+static int host_put_pt(struct vgpu_host_share *hs, const struct vgpu_bar1_slot *bslot,
+		       u32 idx, u64 *buf, const u32 *off, const u32 *page, u32 n)
+{
+	u32 i;
+
+	for (i = 0; i < 512u + n; i++) {
+		u32 pg = i < 512u ? HOST_PAGE_REST : page[i - 512u];
+
+		buf[i < 512u ? i : (off[i - 512u] >> 12) & 511u] =
+			((host_pt_page(bslot, pg) >> 4) & 0x000fffffffffff00ULL) | 0x09ULL;
+	}
+	return host_put_page(hs, bslot, idx, buf);
 }
 
 static int host_bar0_init(struct vgpu_host_share *hs)
 {
+	/* RM reads these past its register functions to see if the GPU is there. */
+	static const u32 id_regs[] = { 0x0u, 0x4u, 0xa00u };
+	static const u32 id_off[] = { 0u };
+	static const u32 id_page[] = { HOST_PAGE_ID };
+	static const u32 um_off[] = { HOST_USERMODE_OFF, HOST_FAULT_OFF };
+	static const u32 um_page[] = { HOST_PAGE_USERMODE, HOST_PAGE_FAULT };
 	struct vgpu_bar1_slot bslot;
-	u64 rest, db;
 	u64 *buf;
 	int rc;
 	u32 i;
 
 	if (!mdev_bar1_slot_info(hs->d, hs->m->bar1_slot, &bslot))
 		return -ENODEV;
-	buf = kmalloc(4096, GFP_KERNEL);
+	buf = kzalloc(4096, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
-	rest = ((host_pt_page(&bslot, HOST_PAGE_REST) >> 4) & 0x000fffffffffff00ULL) | 0x09ULL;
-	db = ((host_pt_page(&bslot, HOST_PAGE_USERMODE) >> 4) & 0x000fffffffffff00ULL) | 0x09ULL;
-
+	rc = host_put_page(hs, &bslot, HOST_PAGE_FAULT, buf);
+	for (i = 0; i < ARRAY_SIZE(id_regs); i++)
+		mdev_bar0_read(hs->m, id_regs[i], (u8 *)buf + id_regs[i], 4);
+	if (!rc)
+		rc = host_put_page(hs, &bslot, HOST_PAGE_ID, buf);
 	/* All ones is what a dead device returns: nobody mistakes it for a value. */
 	memset(buf, 0xff, 4096);
-	rc = vgpu_rs_phys_vram_rw(hs->d, host_pt_page(&bslot, HOST_PAGE_REST), buf, 4096, true);
 	if (!rc)
-		rc = vgpu_rs_phys_vram_rw(hs->d, host_pt_page(&bslot, HOST_PAGE_USERMODE),
-					  buf, 4096, true);
-	for (i = 0; i < 512u; i++)
-		buf[i] = rest;
+		rc = host_put_page(hs, &bslot, HOST_PAGE_REST, buf);
 	if (!rc)
-		rc = vgpu_rs_phys_vram_rw(hs->d, host_pt_page(&bslot, HOST_PT_REST), buf, 4096, true);
-	buf[(HOST_USERMODE_OFF >> 12) & 511u] = db;
+		rc = host_put_page(hs, &bslot, HOST_PAGE_USERMODE, buf);
 	if (!rc)
-		rc = vgpu_rs_phys_vram_rw(hs->d, host_pt_page(&bslot, HOST_PT_USERMODE),
-					  buf, 4096, true);
+		rc = host_put_pt(hs, &bslot, HOST_PT_REST, buf, NULL, NULL, 0u);
+	if (!rc)
+		rc = host_put_pt(hs, &bslot, HOST_PT_ID, buf, id_off, id_page,
+				 ARRAY_SIZE(id_off));
+	if (!rc)
+		rc = host_put_pt(hs, &bslot, HOST_PT_USERMODE, buf, um_off, um_page,
+				 ARRAY_SIZE(um_off));
 	kfree(buf);
 	if (rc)
 		return rc;
