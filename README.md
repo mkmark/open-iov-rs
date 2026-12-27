@@ -151,7 +151,7 @@ Measured on bare-metal NVIDIA DGX Spark / MSI EdgeXpert (`10de:2e12`, Linux `7.0
 - Hosts with UEFI Secure Boot enabled require either disabling Secure Boot or signing `vgpu_rs.ko` with an enrolled MOK key.
 - No display output from guests (render and compute only; on GB10 headless desktops/games use VirtualGL `vglrun -d egl`).
 - On discrete GPUs (GA102/GB202), VRAM is split into fixed slices, not shared dynamically. On integrated GB10 (`000f:01:00.0`), never write `1` to `pci/.../remove` (no PCIe hotplug rescan).
-- The host cannot use the card while this module owns it, except through the experimental host share (`host_vram_mb=N`), which has been tested only against a simulated GPU. See [`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md#host-share).
+- The host cannot use the card while this module owns it, except through the experimental host share (`host_vram_mb=N`), which has been tested on one RTX 3090 with driver `620.70.10` and has no display output. See [`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md#host-share).
 - Other GPU generations (pre-Turing Pascal/Volta, Hopper/datacenter, and post-`570.144` `GB206`/`GB207`) fail closed; sibling `TU10x`/`TU11x`, `GA10x`, `AD10x`, and `GB20x` SKUs beyond the 4 verified GPUs are experimental (see [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md)).
 
 **Help wanted:** if you try this on your own hardware, please open an issue with the result, whether it worked or not.

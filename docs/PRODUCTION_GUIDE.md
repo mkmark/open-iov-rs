@@ -60,7 +60,7 @@ Operator guide for building, deploying, verifying, and operating **`open-iov-lab
 
 ### Host share
 
-**Experimental: tested with a simulated GPU and a mock driver, never on real hardware or with the real `nvidia.ko`.**
+**Experimental.** Tested on one RTX 3090 (Linux 7.0) with `nvidia.ko` 620.70.10: `nvidia-smi` and CUDA on the host, alone and next to a Windows VM (621.47) that ran CUDA, Vulkan and D3D11, plus unload and reload of `nvidia.ko` while the VM ran. Vulkan on the host is not reliable: one process at a time usually passes a 5 s test but sometimes hangs the GPU (3 times in about 150 runs), and two at once hang it at the first try. After such a hang the module may not unload cleanly, and the host then needs a reboot. Not tested: Turing, Ada, a `570.144` host driver, more than one VM next to the share, and runs of more than a few minutes.
 
 `host_vram_mb=N` (even, at least 1024; default 0, off) reserves `N` MiB of VRAM for the host. The module adds a virtual PCI device, usually `8000:00:00.0`, to which the host's unmodified `nvidia.ko` binds. This share is a client like a VM: it takes one VM ID, one BAR1 slot and one VRAM slice, and it passes through the same page-table mirrors, Copy Engine scans and RPC checks.
 
@@ -68,9 +68,9 @@ Operator guide for building, deploying, verifying, and operating **`open-iov-lab
 | :--- | :--- |
 | **Requirements** | `x86_64`; Linux `>= 6.18` with `KPROBES`, `IRQ_MSI_LIB` and `PREEMPT_COUNT`; Turing, Ampere or Ada; resizable BAR with a BAR1 of at least 4 GiB. Otherwise the module loads without the share, or refuses the parameter, and says why in `dmesg` |
 | **Host driver** | The RPC versions the module knows are `570.144` and the R620 branch. Others may fail to initialize |
-| **Limits** | Compute and rendering only, no display output. The driver sees a BAR1 of 128 MiB |
+| **Limits** | CUDA only for now, Vulkan can hang (see above). No display output. The driver sees a BAR1 of 128 MiB |
 | **Register access** | The module places kprobes on the six `osDevReadReg*` and `osDevWriteReg*` functions of `nvidia.ko`. Other GPUs that use the same driver keep working, but each of their register accesses through these functions costs a trap |
-| **Doorbells** | A kernel thread polls for doorbells from user space, every 10 to 20 us while busy and up to 1 ms when idle. It uses some CPU time all the time |
+| **Doorbells** | A kernel thread polls for doorbells from user space, every 10 to 20 us while busy and up to 1 ms when idle. On the test host it took under 1% of a CPU when idle and 9% during a CUDA benchmark. A 4 KiB copy takes 0.25 to 0.5 ms, so many small submissions are slow |
 | **Security** | The share protects VMs from mistakes of the host driver. It is no boundary against the host kernel, which can access all of the GPU anyway |
 
 ```bash
