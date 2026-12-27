@@ -945,6 +945,7 @@ int mdev_pt_sync_shared_shadow_root_locked(struct vgpu_rs_mdev *m,
 void mdev_pt_free_shadow_root(struct vgpu_rs_dev *d, struct vgpu_pt_node *pt);
 int mdev_protect_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base);
 void mdev_invalidate_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base);
+void mdev_bar1_clear_pd0(struct vgpu_rs_mdev *m, const struct vgpu_bar1_slot *bslot);
 u32 mdev_snapshot_inst_bases(struct vgpu_rs_mdev *m, u64 *dst, u32 cap);
 u64 mdev_encode_sys_pde4k(u64 guest_pde, dma_addr_t child_dma);
 int mdev_flush_phys_mmu(struct vgpu_rs_dev *d);

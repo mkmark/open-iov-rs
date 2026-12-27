@@ -368,8 +368,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		struct vgpu_bar1_slot bslot;
 		bool bar1_wr_ok = true;
 		if (mdev_bar1_slot_info(d, m->bar1_slot, &bslot)) {
-			memset(m->bar1_pd0_cache, 0, (size_t)bslot.pd0_bytes);
-			memset(m->bar1_pt_hash, 0, (size_t)bslot.pd0_bytes);
+			mdev_bar1_clear_pd0(m, &bslot);
 			if (vgpu_rs_phys_vram_rw(d, bslot.pd0_pa, m->bar1_pd0_cache,
 						 (size_t)bslot.pd0_bytes, true) != 0)
 				bar1_wr_ok = false;
@@ -1773,8 +1772,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 	lockdep_assert_held(&m->pin_lock);
 
 	if (mdev_bar1_slot_info(d, m->bar1_slot, &bslot)) {
-		memset(m->bar1_pd0_cache, 0, (size_t)bslot.pd0_bytes);
-		memset(m->bar1_pt_hash, 0, (size_t)bslot.pd0_bytes);
+		mdev_bar1_clear_pd0(m, &bslot);
 		if (vgpu_rs_phys_vram_rw(d, bslot.pd0_pa, m->bar1_pd0_cache,
 					 (size_t)bslot.pd0_bytes, true) != 0)
 			bar1_wr_ok = false;

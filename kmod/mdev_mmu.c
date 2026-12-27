@@ -3017,6 +3017,13 @@ static int vgpu_bar1_win_pde(struct vgpu_rs_dev *d, u32 k, u64 leaf)
 	return rc ? rc : mdev_flush_phys_mmu(d);
 }
 
+/* For a window without a block. The CPU may read ahead from the window before it, and an
+ * access through an invalid entry stops BAR1 for all clients. */
+static u64 vgpu_bar1_win_empty(struct vgpu_rs_dev *d)
+{
+	return dev_is_v3(d) ? 0x18ULL : 0x8ULL;
+}
+
 static u64 vgpu_bar1_win_leaf(struct vgpu_rs_dev *d, u64 pa)
 {
 	return dev_is_v3(d) ? (0x09ULL | (pa & 0x000000fffffff000ULL))
@@ -3176,9 +3183,9 @@ static void vgpu_bar1_win_fini(struct vgpu_rs_dev *d)
 		if (busy)
 			usleep_range(10, 50);
 	} while (busy);
+	iounmap(b->map);
 	for (k = 0; k < VGPU_BWIN_CNT; k++)
 		(void)vgpu_bar1_win_pde(d, k, 0ULL);
-	iounmap(b->map);
 	kfree(b);
 }
 
@@ -3217,6 +3224,9 @@ static void vgpu_bar1_win_init(struct vgpu_rs_dev *d)
 		b->w[i].blk = ~0ULL;
 	for (i = 0; i < VGPU_BWIN_CAND; i++)
 		b->cand[i].blk = ~0ULL;
+	for (i = 0; i < VGPU_BWIN_CNT; i++)
+		if (vgpu_bar1_win_pde(d, i, vgpu_bar1_win_empty(d)))
+			goto fail;
 	b->map = ioremap_wc(d->bar1_phys_base + ((u64)VGPU_BWIN_FIRST << VGPU_BWIN_SHIFT),
 			    (size_t)VGPU_BWIN_CNT << VGPU_BWIN_SHIFT);
 	if (!b->map)
@@ -3243,7 +3253,7 @@ static void vgpu_bar1_win_init(struct vgpu_rs_dev *d)
 		t_win += ktime_get_ns() - t;
 		WRITE_ONCE(d->bar1_win, NULL);
 		b->w[k].blk = ~0ULL;
-		same = same && !vgpu_bar1_win_pde(d, k, 0ULL);
+		same = same && !vgpu_bar1_win_pde(d, k, vgpu_bar1_win_empty(d));
 	}
 	memset(want, 0, PAGE_SIZE);
 	(void)vgpu_rs_phys_vram_rw(d, test_pa, want, PAGE_SIZE, true);
@@ -3619,6 +3629,33 @@ static int mdev_bar1_map_alloc(struct vgpu_rs_mdev *m)
 	return rc;
 }
 
+static void mdev_host_fill_bar0_pd0(struct vgpu_rs_mdev *m, const struct vgpu_bar1_slot *bslot)
+{
+	u32 k;
+
+	for (k = 0; k < VGPU_HOST_BAR0_SLOTS; k++) {
+		m->bar1_pd0_cache[(VGPU_HOST_GUEST_SLOTS + k) * 2u] = 0ULL;
+		m->bar1_pd0_cache[(VGPU_HOST_GUEST_SLOTS + k) * 2u + 1u] =
+			mdev_host_bar0_pde(bslot, k);
+	}
+}
+
+/* PD0 of a slot without any guest memory; the caller writes it to VRAM. Sparse, because
+ * the guest may still access its BAR1, and a fault there stops BAR1 for all clients. The
+ * BAR0 pages of the host share stay: the driver reads them before it sets BAR1 up. */
+void mdev_bar1_clear_pd0(struct vgpu_rs_mdev *m, const struct vgpu_bar1_slot *bslot)
+{
+	const u64 sparse = mdev_is_v3(m) ? 0x18ULL : 0x8ULL;
+	u32 i;
+
+	memset(m->bar1_pt_hash, 0, (size_t)bslot->pd0_bytes);
+	memset(m->bar1_pd0_cache, 0, (size_t)bslot->pd0_bytes);
+	for (i = 0; i < bslot->pd0_slots; i++)
+		m->bar1_pd0_cache[i * 2u] = sparse;
+	if (m->host)
+		mdev_host_fill_bar0_pd0(m, bslot);
+}
+
 static bool mdev_revoke_bar1_hw_locked(struct vgpu_rs_mdev *m,
 				       const struct vgpu_bar1_slot *bslot)
 {
@@ -3626,8 +3663,7 @@ static bool mdev_revoke_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	unsigned long bflags;
 	bool wr_ok, flush_ok;
 
-	memset(m->bar1_pd0_cache, 0, (size_t)bslot->pd0_bytes);
-	memset(m->bar1_pt_hash, 0, (size_t)bslot->pd0_bytes);
+	mdev_bar1_clear_pd0(m, bslot);
 	wr_ok = (vgpu_rs_phys_vram_rw(d, bslot->pd0_pa, m->bar1_pd0_cache,
 				      (size_t)bslot->pd0_bytes, true) == 0);
 	mdev_bar1_map_clear(m);
@@ -3796,7 +3832,6 @@ static int mdev_host_fill_pd0(struct vgpu_rs_mdev *m, const struct vgpu_bar1_slo
 {
 	unsigned long rflags;
 	u64 bar2_pd3e;
-	u32 k;
 
 	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	bar2_pd3e = m->bar2_pd3e;
@@ -3805,12 +3840,7 @@ static int mdev_host_fill_pd0(struct vgpu_rs_mdev *m, const struct vgpu_bar1_slo
 	    mdev_host_read_pd0(m, bar2_pd3e, g_pd0 + VGPU_HOST_BAR1_SLOTS * 2u,
 			       VGPU_HOST_BAR3_SLOTS))
 		return -EIO;
-	/* A revoke clears these, and leaves the slot marked as not synced. */
-	for (k = 0; k < VGPU_HOST_BAR0_SLOTS; k++) {
-		m->bar1_pd0_cache[(VGPU_HOST_GUEST_SLOTS + k) * 2u] = 0ULL;
-		m->bar1_pd0_cache[(VGPU_HOST_GUEST_SLOTS + k) * 2u + 1u] =
-			mdev_host_bar0_pde(bslot, k);
-	}
+	mdev_host_fill_bar0_pd0(m, bslot);
 	return 0;
 }
 
