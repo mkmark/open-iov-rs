@@ -807,6 +807,10 @@ fn bar1_mirror_slot<F: GmmuFmt, O: Bar1MirrorOps>(
     let mut split_2m = false;
     let mut split_big_mask: u32 = 0;
     let mut big_pt_hash: u64 = 0;
+    // 64 KiB windows that a large leaf serves. All others must end sparse, never invalid:
+    // an access through an invalid entry faults BAR1, and until the next invalidate every
+    // read of BAR1 fails, for the other clients and the host too.
+    let mut large_mask: u32 = 0;
 
     // 2. 2 MiB leaf OR 64 KiB PT_BIG (VID_MEM only; split any leaf overlapping inst_base).
     // Discriminate leaf (bit 0 == 1) vs directory (bit 0 == 0) via Verus-verified
@@ -822,6 +826,7 @@ fn bar1_mirror_slot<F: GmmuFmt, O: Bar1MirrorOps>(
                     stats.has_mapped_vram = true;
                     stats.vid_cnt = stats.vid_cnt.saturating_add(1);
                     h_big = nv;
+                    large_mask = u32::MAX;
                 }
             }
         },
@@ -846,11 +851,21 @@ fn bar1_mirror_slot<F: GmmuFmt, O: Bar1MirrorOps>(
                         && let Ok(shift) = u32::try_from(j)
                     {
                         split_big_mask |= 1u32.wrapping_shl(shift);
+                    } else if let Some(&gp) = tbl.get(j)
+                        && F::translate_bar1_vid_leaf(sl, gp, PAGE_64K, insts) != 0
+                        && let Ok(shift) = u32::try_from(j)
+                    {
+                        large_mask |= 1u32.wrapping_shl(shift);
                     }
                     j = j.saturating_add(1);
                 }
                 big_pt_hash =
                     fnv1a_u64s(tbl) ^ 0xa5a5_0002u64 ^ (u64::from(split_big_mask) << 32);
+                // Without a 4 KiB table nothing else covers the empty windows.
+                let big_alone = !g_sml_present && split_big_mask == 0;
+                if big_alone {
+                    big_pt_hash ^= 0x1_0000u64;
+                }
                 let cached_hash = pt_hash.get(idx_big).copied().unwrap_or(0);
                 let mut big_write_ok = true;
                 if cached_hash != big_pt_hash {
@@ -869,7 +884,7 @@ fn bar1_mirror_slot<F: GmmuFmt, O: Bar1MirrorOps>(
                             0
                         };
                         if let Some(dst) = h_pt.get_mut(j) {
-                            *dst = nv;
+                            *dst = if nv == 0 && big_alone { F::SPARSE_PTE } else { nv };
                         }
                         j = j.saturating_add(1);
                     }
@@ -925,6 +940,7 @@ fn bar1_mirror_slot<F: GmmuFmt, O: Bar1MirrorOps>(
         if split_big_mask != 0 {
             sml_key ^= big_pt_hash ^ 0x6400_0001u64;
         }
+        sml_key ^= u64::from(large_mask) << 24;
         let cached_sml = pt_hash.get(idx_sml).copied().unwrap_or(0);
         if cached_sml != sml_key {
             if let Some(tbl) = sml_tbl {
@@ -1033,6 +1049,13 @@ fn bar1_mirror_slot<F: GmmuFmt, O: Bar1MirrorOps>(
                 }
             }
 
+            for (j, dst) in h_pt.iter_mut().enumerate() {
+                let window = u32::try_from(j >> 4).unwrap_or(0);
+                if *dst == 0 && large_mask & 1u32.wrapping_shl(window) == 0 {
+                    *dst = F::SPARSE_PTE;
+                }
+            }
+
             if ops.write_vram_u64s(vram_sml_pa, h_pt) {
                 if let Some(hslot) = pt_hash.get_mut(idx_sml) {
                     *hslot = sml_key;
@@ -1087,6 +1110,9 @@ fn bar1_mirror_slot<F: GmmuFmt, O: Bar1MirrorOps>(
         if let Some(hslot) = pt_hash.get_mut(idx_sml) {
             *hslot = 0;
         }
+    }
+    if h_big == 0 && h_sml == 0 && stats.ok {
+        h_big = F::SPARSE_PDE;
     }
 
     if let Some(slot) = pd0_cache.get_mut(idx_big)
@@ -2736,7 +2762,7 @@ mod tests {
             .iter()
             .find(|(pa, _)| *pa == pt_small_base + 3 * PAGE_4K)
             .expect("split 2M slot3 must materialize PT_SMALL");
-        assert_eq!(sml3.1[0], 0); // exact inst_base 4K page MUST be invalid (Astra C1)
+        assert_eq!(sml3.1[0], CANONICAL_SPARSE); // exact inst_base 4K page MUST NOT be mapped (Astra C1)
         assert_ne!(sml3.1[1], 0); // adjacent 4K page remains valid
 
         // Now test write failure propagation (Astra #6): hash MUST NOT advance and stats.ok == false!
@@ -3326,8 +3352,11 @@ mod tests {
         // Big PT slot 0 cleared because split; slot 1 relocated
         assert_eq!(backend.vram_writes[0].1[0], 0);
         assert_eq!(backend.vram_writes[0].1[1] & 0x0000_00ff_ffff_f000u64, sl.base + inst_base + PAGE_64K);
-        // Small PT page 0 (inst_base) MUST be 0; page 1 (inst_base + 4K) MUST be relocated!
-        assert_eq!(backend.vram_writes[1].1[0], 0);
+        // Small PT page 0 (inst_base) MUST NOT be mapped; page 1 (inst_base + 4K) MUST be relocated!
+        assert_eq!(backend.vram_writes[1].1[0], V3_CANONICAL_SPARSE_PTE);
+        // Slot 1 of the big PT serves pages 16..32: the empty small entries there stay invalid.
+        assert_eq!(backend.vram_writes[1].1[16], 0);
+        assert_eq!(backend.vram_writes[1].1[32], V3_CANONICAL_SPARSE_PTE);
         assert_eq!(backend.vram_writes[1].1[1] & 0x0000_00ff_ffff_f000u64, sl.base + inst_base + PAGE_4K);
     }
 
@@ -3387,6 +3416,54 @@ mod tests {
     }
 
     #[test]
+    fn bar1_mirror_leaves_no_invalid_entry() {
+        let sl = VramSlice { base: 0x1_0000_0000, size: 0x4000_0000 };
+        let vid = |pa: u64| ((pa >> 12) << 8) | 1;
+        let inst = 0x10_0000u64;
+        let mut backend = RecBar1Backend {
+            guest_mem: BTreeMap::new(),
+            vram_writes: Vec::new(),
+            fail_write: false,
+        };
+        let mut big = alloc::vec![0u64; 32];
+        big[1] = vid(0x20_0000);
+        backend.guest_mem.insert((0x40_0000, false), big);
+        let mut sml = alloc::vec![0u64; 512];
+        sml[0] = vid(inst); // refused
+        sml[1] = vid(inst + PAGE_4K);
+        sml[2] = vid(sl.size); // outside the slice
+        backend.guest_mem.insert((0x50_0000, false), sml);
+        let g_pd0 = [
+            ((0x40_0000u64 >> 8) << 4) | 0x2, // only 64 KiB pages
+            0,
+            0, // only 4 KiB pages
+            ((0x50_0000u64 >> 8) << 4) | 0x2,
+            0, // nothing
+            0,
+        ];
+        let mut pd0_cache = [0u64; 6];
+        let mut pt_hash = [0u64; 6];
+        let mut scratch = alloc::boxed::Box::new(Bar1MirrorScratch::zeroed());
+        let mut run = |backend: &mut RecBar1Backend, insts: &[u64]| {
+            let st = bar1_mirror_pd0_v1(
+                backend, sl, &g_pd0, 3, 0x2_0000_0000, 0x2_0100_0000, 0x100, insts,
+                &mut pd0_cache, &mut pt_hash, &mut scratch,
+            );
+            assert!(st.ok);
+            pd0_cache
+        };
+        let cache = run(&mut backend, &[inst]);
+        assert_eq!(cache[4], CANONICAL_SPARSE);
+        assert_eq!(backend.vram_writes.len(), 2);
+        let big = &backend.vram_writes[0].1;
+        assert_eq!(big[1] & 1, 1);
+        assert!(big.iter().enumerate().all(|(j, &e)| j == 1 || e == CANONICAL_SPARSE));
+        let sml = &backend.vram_writes[1].1;
+        assert_eq!(sml[1] & 1, 1);
+        assert!(sml.iter().enumerate().all(|(j, &e)| j == 1 || e == CANONICAL_SPARSE));
+    }
+
+    #[test]
     fn v3_bar1_2m_split_preserves_native_4k_pt_small_precedence() {
         let sl = VramSlice { base: 0x1_0000_0000, size: 0x4000_0000 };
         let inst_base = 0x20_0000u64;
@@ -3438,8 +3515,8 @@ mod tests {
         assert!(!st.smsked_in_ept);
         assert_eq!(backend.vram_writes.len(), 1);
         let written = &backend.vram_writes[0].1;
-        // Slot 0 (inst_base): excluded -> 0
-        assert_eq!(written[0], 0);
+        // Slot 0 (inst_base): excluded -> sparse
+        assert_eq!(written[0], V3_CANONICAL_SPARSE_PTE);
         // Slot 1: synthesized from 2 MiB leaf
         assert_eq!(written[1] & 0x0000_00ff_ffff_f000u64, sl.base + inst_base + PAGE_4K);
         // Slot 3: native 4 KiB VID PT_SMALL entry MUST win over synthesized 2 MiB leaf!

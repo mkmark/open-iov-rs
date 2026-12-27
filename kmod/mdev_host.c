@@ -333,6 +333,17 @@ static bool host_revoke(struct vgpu_host_share *hs, u64 lo, u64 hi)
 	return true;
 }
 
+static bool host_range_mapped(struct vgpu_host_share *hs, u64 lo, u64 hi)
+{
+	unsigned long flags;
+	bool mapped;
+
+	spin_lock_irqsave(&hs->map_lock, flags);
+	mapped = host_map_overlap(hs, lo, hi) != NULL;
+	spin_unlock_irqrestore(&hs->map_lock, flags);
+	return mapped;
+}
+
 static int host_map_cmp(void *priv, const struct list_head *a, const struct list_head *b)
 {
 	u64 pa = list_entry(a, struct host_dma_map, lnode)->it.start;
@@ -364,8 +375,10 @@ static void host_unmap_work_fn(struct work_struct *work)
 		n = list_first_entry(&todo, struct host_dma_map, lnode);
 		lo = n->it.start;
 		hi = lo;
+		/* Each revoke stops the GPU's translations for a moment, and pages rarely lie
+		 * side by side: take all up to the next address that is mapped now. */
 		list_for_each_entry_safe(n, tmp, &todo, lnode) {
-			if (n->it.start > hi)
+			if (n->it.start > hi && host_range_mapped(hs, hi, n->it.start))
 				break;
 			hi = max_t(u64, hi, n->it.last + 1u);
 			list_move_tail(&n->lnode, &run);

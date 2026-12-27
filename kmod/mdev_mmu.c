@@ -661,7 +661,8 @@ int mdev_protect_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 
 /* Invalidate cached leaf hashes for any mirrored VID leaf currently marked
  * READ_ONLY overlapping a freed channel's inst_base so subsequent VRAM reuse
- * restores writable permissions cleanly (Astra PR12 R1 #3). */
+ * restores writable permissions cleanly (Astra PR12 R1 #3). The BAR1 mirror refused the
+ * page, too: without a new sync the guest's writes to it would get lost. */
 void mdev_invalidate_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 {
 	struct vgpu_pt_node *node;
@@ -737,6 +738,8 @@ void mdev_invalidate_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 		m->vas_fast_epoch++;
 		atomic_set(&m->pt_vram_dirty, 1);
 	}
+	memset(m->bar1_pt_hash, 0, sizeof(m->bar1_pt_hash));
+	mdev_bar1_mark_dirty(m);
 	mutex_unlock(&m->pt_lock);
 }
 
@@ -3065,6 +3068,19 @@ static void vgpu_bar1_win_work(struct work_struct *work)
 		pr_err("vgpu_rs: BAR1 read windows off, MMU flush failed\n");
 }
 
+/* After a fault of any BAR1 client, reads of BAR1 return 0xbad0acXX until the next
+ * invalidate. Real data with such a word only takes the slow way. */
+static bool vgpu_bar1_read_failed(const void *buf, size_t len)
+{
+	const u8 *p = buf;
+	size_t i;
+
+	for (i = 0; i + 4u <= len; i += 4u)
+		if (get_unaligned_le32(p + i) >> 8 == 0xbad0acu)
+			return true;
+	return false;
+}
+
 /* Read VRAM through a window. False: the caller has to use PRAMIN. */
 bool vgpu_rs_bar1_win_read(struct vgpu_rs_dev *d, u64 pa, void *buf, size_t len)
 {
@@ -3074,6 +3090,7 @@ bool vgpu_rs_bar1_win_read(struct vgpu_rs_dev *d, u64 pa, void *buf, size_t len)
 	const u8 __iomem *src;
 	unsigned long flags;
 	u8 *p = buf;
+	size_t left = len;
 	u32 k, c;
 
 	if (!b || !READ_ONCE(b->on) || irqs_disabled() || !irq_fpu_usable() ||
@@ -3105,30 +3122,33 @@ bool vgpu_rs_bar1_win_read(struct vgpu_rs_dev *d, u64 pa, void *buf, size_t len)
 	src = (const u8 __iomem *)b->map + ((u64)k << VGPU_BWIN_SHIFT) +
 	      (pa & ((1ULL << VGPU_BWIN_SHIFT) - 1ULL));
 	kernel_fpu_begin();
-	while (len) {
+	while (left) {
 		u32 off = (u32)((uintptr_t)src & 63u);
 		size_t n;
 
-		if (off || len < 64u) {
+		if (off || left < 64u) {
 			u8 line[64];
 
-			n = min_t(size_t, len, 64u - off);
+			n = min_t(size_t, left, 64u - off);
 			vgpu_rs_read_wc_lines(line, src - off, 64u);
 			memcpy(p, line + off, n);
 		} else {
-			n = len & ~(size_t)63u;
+			n = left & ~(size_t)63u;
 			vgpu_rs_read_wc_lines(p, src, n);
 		}
 		p += n;
 		src += n;
-		len -= n;
+		left -= n;
 	}
 	kernel_fpu_end();
 
 	spin_lock_irqsave(&b->lock, flags);
 	b->w[k].users--;
 	spin_unlock_irqrestore(&b->lock, flags);
-	return true;
+	if (!vgpu_bar1_read_failed(buf, len))
+		return true;
+	pr_warn_ratelimited("vgpu_rs: BAR1 read of VRAM 0x%llx failed, using PRAMIN\n", pa);
+	return false;
 #else
 	return false;
 #endif
