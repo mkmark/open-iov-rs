@@ -1429,6 +1429,21 @@ void mdev_db_work_stop(struct vgpu_rs_mdev *m)
 	wake_up_all(&m->db_done_wq);
 }
 
+/* The token the guest rings for a channel that has none bound yet. Binding checks it
+ * like any token that the guest wrote. chan_lock held. */
+static bool mdev_unbound_guest_token(struct vgpu_rs_mdev *m, const struct vgpu_guest_chan *ch,
+				     u32 *tok)
+{
+	u32 rl = 0u;
+
+	if (!ch->mirror_installed || !mdev_ga10x_chan_runlist(m, ch, &rl))
+		return false;
+	*tok = (rl << 16) | ((ch->flags & 0x200000u) ?
+			     (((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u) :
+			     (ch->cid & 0xffffu));
+	return true;
+}
+
 /* Guest tokens of the channels whose GP_PUT moved since the last doorbell of them. */
 u32 mdev_advanced_tokens(struct vgpu_rs_mdev *m, u32 *toks, u32 max)
 {
@@ -1439,15 +1454,18 @@ u32 mdev_advanced_tokens(struct vgpu_rs_mdev *m, u32 *toks, u32 max)
 		const struct vgpu_guest_chan *ch = &m->chans[ci];
 		u64 at[2] = { ch->userd_active ? ch->userd_active : ch->userd_base,
 			      ch->userd_active ? 0ULL : ch->userd_alt };
+		u32 tok = ch->guest_token;
 		u32 k, put;
 
-		if (!ch->active || !ch->token_bound)
+		if (!ch->active)
 			continue;
 		for (k = 0; k < ARRAY_SIZE(at); k++) {
+			/* Zero at the other address means that the guest does not use it. */
 			if (at[k] && !mdev_guest_mem_rw(m, at[k] + 0x8cu, ch->userd_is_sys,
 							&put, 4, false) &&
-			    put != ch->last_gp_put) {
-				toks[n++] = ch->guest_token;
+			    put != ch->last_gp_put && (k == 0u || put)) {
+				if (ch->token_bound || mdev_unbound_guest_token(m, ch, &tok))
+					toks[n++] = tok;
 				break;
 			}
 		}
