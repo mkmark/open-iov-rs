@@ -1019,6 +1019,10 @@ void mdev_detach_ce_pre_overlays_chan(struct vgpu_rs_mdev *m, u32 chan_idx,
 void mdev_rpc_note_alloc_sys_range_locked(struct vgpu_rs_mdev *m, u64 gpa, u64 len);
 bool mdev_interval_overlaps(u64 lo, u64 hi, u64 u_lo, u64 u_hi);
 bool mdev_rpc_alloc_overlaps_locked(const struct vgpu_rs_mdev *m, u64 u_lo, u64 u_hi);
+/* Neither has to start on a page: a length of one page would also cover the next page,
+ * which can belong to anything. */
+#define VGPU_ERRN_SIZE  16u     /* NvNotification */
+#define VGPU_USERD_SIZE 0x200u
 bool mdev_page_range_overlaps(u64 base, u64 len, u64 u_lo, u64 u_hi);
 bool mdev_chan_overlaps_unmap(const struct vgpu_guest_chan *ch, u64 u_lo, u64 u_hi);
 void mdev_free_staged_pbs(struct list_head *pbs);

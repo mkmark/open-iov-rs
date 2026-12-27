@@ -3341,7 +3341,7 @@ void mdev_client_dma_unmap(struct vgpu_rs_mdev *m, u64 iova, u64 length)
 								mdev_invalidate_inst_base_ptes(m, freed_inst);
 						}
 						if (errn_base &&
-						    (!errn_sys || !mdev_page_range_overlaps(errn_base, 0x1000ULL, rel_lo, rel_hi))) {
+						    (!errn_sys || !mdev_page_range_overlaps(errn_base, VGPU_ERRN_SIZE, rel_lo, rel_hi))) {
 							u8 rc_hdr[14];
 							__le16 rc_status = cpu_to_le16(0xffffu);
 							int w1, w2;
