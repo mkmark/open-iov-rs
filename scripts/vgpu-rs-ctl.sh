@@ -86,8 +86,8 @@ Commands:
       vm_channels=64 allows up to 32 VMs instead of 16 (Ampere only); each VM
       then gets 64 channel IDs instead of 128. slice_mb=512 adds a pci-512m type.
       host_vram_mb=2048 gives the host itself 2 GiB of the GPU, as a virtual PCI
-      device for its own nvidia.ko (experimental, tested on one RTX 3090: CUDA
-      works, Vulkan can hang the GPU; no display output).
+      device for its own nvidia.ko (experimental, tested on one RTX 3090;
+      compute and rendering, no display output).
 
   create <bdf> <1g|2g|4g|8g|<N>m> [uuid]
       Create a pci-1g, pci-2g, pci-4g, pci-8g, or slice_mb mdev instance. Generates a UUID
