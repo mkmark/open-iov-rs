@@ -526,3 +526,16 @@ fn events_unknown_to_570_are_accepted_locally() {
         Some(RequestAction::Forward { len: 24 + 20 })
     );
 }
+
+#[test]
+fn access_bit_buffer_is_accepted_locally() {
+    let mut g = vec![0u8; 32 + 528];
+    put32(&mut g, 0, 0xc1d0_0001);
+    put32(&mut g, 12, 0xc763);
+    put32(&mut g, 16, 0x56);
+    put32(&mut g, 20, 528);
+    let mut out = vec![0u8; 65536];
+    assert_eq!(translate_request(ALLOC, &mut g, &mut out), Some(RequestAction::Reply));
+    assert_eq!((get32(&g, 0), get32(&g, 12), get32(&g, 16)), (0xc1d0_0001, 0xc763, 0));
+    assert!(out.iter().all(|&b| b == 0));
+}

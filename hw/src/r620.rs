@@ -67,6 +67,10 @@ const RUSD_INIT: u32 = 0x2080_0afe;
 const EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
 /// `NV2080_NOTIFIERS_MAXCOUNT` of 570.
 const NOTIFIERS_570: u32 = 197;
+/// `MMU_VIDMEM_ACCESS_BIT_BUFFER`. The unit records the VRAM accesses of the
+/// whole GPU, so no guest gets one. UVM of R620 on Linux refuses the GPU if the
+/// allocation fails, but uses the buffer only in a test: say that it exists.
+const ACCESS_BIT_BUFFER: u32 = 0xc763;
 const PCE_CONFIG: u32 = 0x2080_2a0f;
 const NVENC_CAPS: u32 = 0x0080_1b02;
 const DEVICE_INFO: u32 = 0x2080_1112;
@@ -881,8 +885,12 @@ fn request_ctrl(guest: &mut [u8], out: &mut [u8]) -> Option<RequestAction> {
     Some(RequestAction::Forward { len: total })
 }
 
-fn request_alloc(guest: &[u8], out: &mut [u8]) -> Option<RequestAction> {
+fn request_alloc(guest: &mut [u8], out: &mut [u8]) -> Option<RequestAction> {
     let len = params_len(guest, 20, ALLOC_HDR)?;
+    if rd_u32(guest, 12)? == ACCESS_BIT_BUFFER {
+        wr_u32(guest, 16, 0)?;
+        return Some(RequestAction::Reply);
+    }
     let fw_len = alloc_params_570(rd_u32(guest, 12)?, len).unwrap_or(len);
     let total = ALLOC_HDR.checked_add(fw_len)?;
     if total > MAX_RPC_PAYLOAD_SINGLE {
