@@ -814,7 +814,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 						wait_ci = ci;
 						wait_incarnation = ch->submit.incarnation;
 						wait_seq = this_seq;
-						wait_uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+						wait_uaddr = ch->userd_base;
 						wait_userd_sys = ch->userd_is_sys;
 						wait_entries = ch->gp_entries ? ch->gp_entries : 1024u;
 						wait_put = ch->last_gp_put;
@@ -1236,7 +1236,7 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 					    s->hp != hp_match || s->hc != hc_match ||
 					    s->work_token == host_tok)
 						continue;
-					uaddr = s->userd_active ? s->userd_active : s->userd_base;
+					uaddr = s->userd_base;
 					if (!uaddr)
 						continue;
 					if (mdev_guest_mem_rw(m, uaddr + 0x8cu,
@@ -1452,23 +1452,14 @@ u32 mdev_advanced_tokens(struct vgpu_rs_mdev *m, u32 *toks, u32 max)
 	mutex_lock(&m->chan_lock);
 	for (ci = 0; ci < m->chan_hi_water && n < max; ci++) {
 		const struct vgpu_guest_chan *ch = &m->chans[ci];
-		u64 at[2] = { ch->userd_active ? ch->userd_active : ch->userd_base,
-			      ch->userd_active ? 0ULL : ch->userd_alt };
 		u32 tok = ch->guest_token;
-		u32 k, put;
+		u32 put;
 
-		if (!ch->active)
-			continue;
-		for (k = 0; k < ARRAY_SIZE(at); k++) {
-			/* Zero at the other address means that the guest does not use it. */
-			if (at[k] && !mdev_guest_mem_rw(m, at[k] + 0x8cu, ch->userd_is_sys,
-							&put, 4, false) &&
-			    put != ch->last_gp_put && (k == 0u || put)) {
-				if (ch->token_bound || mdev_unbound_guest_token(m, ch, &tok))
-					toks[n++] = tok;
-				break;
-			}
-		}
+		if (ch->active && ch->userd_base &&
+		    !mdev_guest_mem_rw(m, ch->userd_base + 0x8cu, ch->userd_is_sys, &put, 4, false) &&
+		    put != ch->last_gp_put &&
+		    (ch->token_bound || mdev_unbound_guest_token(m, ch, &tok)))
+			toks[n++] = tok;
 	}
 	mutex_unlock(&m->chan_lock);
 	return n;

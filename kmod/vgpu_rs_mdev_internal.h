@@ -470,8 +470,6 @@ struct vgpu_rs_mdev {
 		u64 errn_base;
 		bool errn_is_sys;
 		u64 userd_base;
-		u64 userd_alt;
-		u64 userd_active;
 		bool userd_is_sys;
 		u32 last_gp_put;
 		u32 carry_non_ce_skip;

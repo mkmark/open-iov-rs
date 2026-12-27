@@ -1676,8 +1676,6 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			struct vgpu_guest_chan *ch = &m->chans[k];
 			struct vgpu_chan_submit_state prev_submit;
 			unsigned long pflags;
-			u32 uidx = (info->flags >> 8) & 7u;
-			u32 upg = (info->flags >> 12) & 0x1ffu;
 			u32 ch_h_dev = info->hp;
 			u32 tk, ri;
 			u64 alloc_lo[16], alloc_hi[16];
@@ -1767,13 +1765,9 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			ch->inst_is_sys = (info->inst_is_sys != 0u);
 			ch->errn_base = info->errn_base;
 			ch->errn_is_sys = (info->errn_is_sys != 0u);
+			/* The firmware uses this address as it is. The USERD index and page in
+			 * the flags are not to be added: that gives the USERD of another channel. */
 			ch->userd_base = info->userd_base;
-			/* On sysmem/0FB channels (virtio-iommu), userd_base is the exact
-			 * channel USERD IOVA; adding (upg << 12) would alias an unrelated
-			 * adjacent IOVA page and cause spurious dma_unmap preemptions. */
-			ch->userd_alt = info->userd_is_sys ? 0ULL
-				: ((info->userd_base & ~0xfffULL) +
-				   ((u64)upg << 12) + ((u64)uidx * 0x200ULL));
 			ch->userd_is_sys = (info->userd_is_sys != 0u);
 			ch->ctrl_sys_cnt = alloc_cnt;
 			for (ri = 0; ri < alloc_cnt; ri++) {

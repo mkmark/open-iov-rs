@@ -378,7 +378,7 @@ bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims
 			}
 		} else if (ch->ce_sem_valid && ch->ce_sem_va) {
 			static u32 sem_ok_log = 0;
-			u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+			u64 uaddr = ch->userd_base;
 			u32 entries = ch->gp_entries ? ch->gp_entries : 1024u;
 			bool gp_done = (uaddr == 0ULL);
 			bool sem_done = false;
@@ -425,7 +425,7 @@ bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims
 				wait_to_log++;
 			}
 		} else {
-			u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+			u64 uaddr = ch->userd_base;
 			if (uaddr) {
 				u32 entries = ch->gp_entries ? ch->gp_entries : 1024u;
 				u32 gp_get = 0, tries;
@@ -467,7 +467,7 @@ bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims
 			 * host comp_cpu reaches ce_dirty_seq (never poll guest memory). */
 			keep_dirty = true;
 		} else if (!done) {
-			u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+			u64 uaddr = ch->userd_base;
 			u64 sem_pa = 0;
 			bool sem_sys = false;
 			bool sem_ok = false;
@@ -863,8 +863,6 @@ bool mdev_chan_overlaps_unmap(const struct vgpu_guest_chan *ch, u64 u_lo, u64 u_
 		return true;
 	if (ch->userd_is_sys && !ch->is_shadowed) {
 		if (mdev_page_range_overlaps(ch->userd_base, 0x1000ULL, u_lo, u_hi))
-			return true;
-		if (ch->userd_alt && mdev_page_range_overlaps(ch->userd_alt, 0x1000ULL, u_lo, u_hi))
 			return true;
 	}
 	if (ch->errn_is_sys && mdev_page_range_overlaps(ch->errn_base, 0x1000ULL, u_lo, u_hi))
@@ -1417,19 +1415,10 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		return false;
 
 	{
-		u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+		u64 uaddr = ch->userd_base;
 		if (mdev_guest_mem_rw(m, uaddr + 0x8cu, ch->userd_is_sys, &gp_put, 4, false)) {
 			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: userd read uaddr=0x%llx\n", m->vm_id, uaddr);
 			return false;
-		}
-		if (ch->is_phys_ce && gp_put == ch->last_gp_put &&
-		    ch->userd_alt && !ch->userd_active) {
-			u32 alt_put = 0;
-			if (!mdev_guest_mem_rw(m, ch->userd_alt + 0x8cu, ch->userd_is_sys, &alt_put, 4, false) &&
-			    alt_put != ch->last_gp_put) {
-				gp_put = alt_put;
-				ch->userd_active = ch->userd_alt;
-			}
 		}
 	}
 	entries = ch->gp_entries ? ch->gp_entries : 1024u;
@@ -1439,7 +1428,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	}
 
 	if (gp_put != ch->last_gp_put || (ch->jr && ch->jr->cnt)) {
-		u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+		u64 uaddr = ch->userd_base;
 
 		if (mdev_guest_mem_rw(m, uaddr + 0x88u, ch->userd_is_sys, &gp_get, 4, false))
 			gp_get = ~0u;
@@ -2068,7 +2057,7 @@ static void mdev_shadow_apply_regs_locked(struct vgpu_rs_mdev *m,
 static void mdev_shadow_write_gp_get(struct vgpu_rs_mdev *m,
 				     struct vgpu_guest_chan *ch, u32 gp_get)
 {
-	u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+	u64 uaddr = ch->userd_base;
 
 	(void)mdev_guest_mem_rw(m, uaddr + 0x88u, ch->userd_is_sys, &gp_get, 4, true);
 }
@@ -2086,7 +2075,7 @@ static bool mdev_shadow_claim_gpes_locked(struct vgpu_rs_mdev *m,
 					  u32 guest_gp_put)
 {
 	struct vgpu_ce_shadow_chan *sc = ch->shadow;
-	u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+	u64 uaddr = ch->userd_base;
 	u32 entries = sc->guest_gpe_cap;
 	u32 cur = ch->last_gp_put, put = 0u, j = 0u;
 	bool same = true;
@@ -2296,7 +2285,7 @@ bool mdev_is_shadow_token(struct vgpu_rs_mdev *m, u32 host_tok)
 static bool mdev_shadow_ring_restarted(struct vgpu_rs_mdev *m,
 				       struct vgpu_guest_chan *ch, u32 gp_put)
 {
-	u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+	u64 uaddr = ch->userd_base;
 	u32 get, i;
 
 	for (i = 0; i < 2u; i++) {
@@ -2451,23 +2440,12 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 
 		/* Snapshot guest USERD.GP_PUT once. */
 		{
-			u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+			u64 uaddr = ch->userd_base;
 			if (mdev_guest_mem_rw(m, uaddr + 0x8cu, ch->userd_is_sys, &guest_gp_put, 4, false)) {
 				mutex_unlock(&m->chan_lock);
 				pr_warn_ratelimited("vgpu_rs[vm%u]: shadow CE fail: userd read uaddr=0x%llx\n",
 						    m->vm_id, uaddr);
 				return;
-			}
-			if (guest_gp_put != ch->last_gp_put && !ch->userd_active) {
-				ch->userd_active = uaddr;
-			} else if (guest_gp_put == ch->last_gp_put && ch->userd_alt && !ch->userd_active) {
-				u32 alt_put = 0;
-				if (!mdev_guest_mem_rw(m, ch->userd_alt + 0x8cu, ch->userd_is_sys,
-						       &alt_put, 4, false) &&
-				    alt_put != ch->last_gp_put) {
-					guest_gp_put = alt_put;
-					ch->userd_active = ch->userd_alt;
-				}
 			}
 		}
 
