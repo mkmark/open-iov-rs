@@ -71,6 +71,10 @@ const NOTIFIERS_570: u32 = 197;
 /// whole GPU, so no guest gets one. UVM of R620 on Linux refuses the GPU if the
 /// allocation fails, but uses the buffer only in a test: say that it exists.
 const ACCESS_BIT_BUFFER: u32 = 0xc763;
+/// Says whether the guest has memory with ZBC clears (`0x2080_0a69` in 570). The
+/// firmware may flush the ZBC table, which all guests share, when none has, so no
+/// guest may say so. R620 fails the memory allocation if this fails; 570 does not.
+const SET_ZBC_REFERENCED: u32 = 0x0080_200a;
 const PCE_CONFIG: u32 = 0x2080_2a0f;
 const NVENC_CAPS: u32 = 0x0080_1b02;
 const DEVICE_INFO: u32 = 0x2080_1112;
@@ -812,6 +816,7 @@ fn local_ctrl_status(cmd: u32, params: &[u8]) -> Option<u32> {
         || cmd & 0xffff_ff00 == 0x2080_a600
         // bInit is false: the guest releases its shared data page.
         || (cmd == RUSD_INIT && params.first() == Some(&0))
+        || cmd == SET_ZBC_REFERENCED
         // An event that 570 does not have and so never raises. The guest
         // unloads if it cannot subscribe to it.
         || (cmd == EVENT_SET_NOTIFICATION

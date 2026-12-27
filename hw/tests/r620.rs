@@ -539,3 +539,16 @@ fn access_bit_buffer_is_accepted_locally() {
     assert_eq!((get32(&g, 0), get32(&g, 12), get32(&g, 16)), (0xc1d0_0001, 0xc763, 0));
     assert!(out.iter().all(|&b| b == 0));
 }
+
+#[test]
+fn zbc_reference_is_accepted_locally() {
+    let mut out = vec![0u8; 65536];
+    for exists in [1u8, 0] {
+        let mut g = control(0x0080_200a, 1);
+        g[40] = exists;
+        put32(&mut g, 12, 0x56);
+        assert_eq!(translate_request(CONTROL, &mut g, &mut out), Some(RequestAction::Reply));
+        assert_eq!((get32(&g, 12), g[40]), (0, exists));
+        assert!(out.iter().all(|&b| b == 0));
+    }
+}
