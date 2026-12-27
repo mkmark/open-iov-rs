@@ -1671,7 +1671,7 @@ fn handle_rm_control<O: RpcMedOps>(
         let pdb_sys = ap == 1 || ap == 2;
         // Require NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS_TRUE (bit 3 = 0x08)
         // so GSP-RM scopes updates strictly to caller's hVASpace and ignores raw chId.
-        if gpa == 0 || (pflags & 0x08u32) == 0u32 {
+        if (gpa == 0 && pdb_sys) || (pflags & 0x08u32) == 0u32 {
             post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         }
@@ -2684,7 +2684,7 @@ fn handle_set_page_dir<O: RpcMedOps>(
         ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
         return;
     };
-    if gpa == 0 || (pflags & 0x08u32) == 0u32 {
+    if (gpa == 0 && pdb_sys) || (pflags & 0x08u32) == 0u32 {
         ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
         return;
     }

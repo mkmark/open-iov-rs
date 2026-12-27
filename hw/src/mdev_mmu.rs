@@ -237,7 +237,7 @@ impl GmmuFmt for GmmuV2 {
                 pd3e
             },
             WalkRoot::ChanPdb { pdb_pa, pdb_sys } => {
-                if pdb_pa == 0 || (va >> 49) != 0 {
+                if (pdb_pa == 0 && pdb_sys) || (va >> 49) != 0 {
                     return None;
                 }
                 if !pdb_sys {
@@ -385,7 +385,7 @@ impl GmmuFmt for GmmuV3 {
             },
             WalkRoot::SinglePd3e { .. } => return None,
             WalkRoot::ChanPdb { pdb_pa, pdb_sys } => {
-                if pdb_pa == 0 || (va >> 57) != 0 {
+                if (pdb_pa == 0 && pdb_sys) || (va >> 57) != 0 {
                     return None;
                 }
                 if !pdb_sys {
@@ -3121,6 +3121,15 @@ mod tests {
         assert_eq!(res.pa_pg, 0x0020_0000);
         assert!(!res.is_sys);
         assert!(!res.all_pt_vid, "fallback past SYS PT_SMALL must NOT be cacheable as all_pt_vid");
+
+        // The page directory itself may lie at offset 0 of the slice, but not of system memory.
+        rdr.0.insert((0x0, false), pde_vid(0x2000));
+        rdr.0.insert((0x0, true), pde_vid(0x2000));
+        let res = gmmu_walk_v1(&mut rdr, WalkRoot::ChanPdb { pdb_pa: 0, pdb_sys: false }, 0, false);
+        assert!(res.found);
+        assert_eq!(res.pa_pg, 0x0020_0000);
+        let res = gmmu_walk_v1(&mut rdr, WalkRoot::ChanPdb { pdb_pa: 0, pdb_sys: true }, 0, false);
+        assert!(!res.found);
     }
 
     #[test]

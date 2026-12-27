@@ -744,6 +744,13 @@ void mdev_invalidate_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 }
 
 /* Snapshot active VID channel inst_base addresses under pdb_lock for Astra C1 checks. */
+/* The page directory of a channel may lie at offset 0 of the VRAM slice: then only the
+ * flags of the PDB word are set. No page directory lies at address 0 of system memory. */
+static bool mdev_pdb_is_set(u32 lo, u32 hi)
+{
+	return (lo & 3u) >= 2u ? (lo & ~0xfffu) || hi : lo || hi;
+}
+
 u32 mdev_snapshot_inst_bases(struct vgpu_rs_mdev *m, u64 *dst, u32 cap)
 {
 	unsigned long flags;
@@ -1596,7 +1603,7 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		return -EINVAL;
 	pdb_sys = (target >= 2u);
 	pdb_pa = ((u64)pdb_hi << 32) | (u64)(pdb_lo & ~0xfffu);
-	if (!pdb_pa)
+	if (!mdev_pdb_is_set(pdb_lo, pdb_hi))
 		return 0;
 	if (pdb_sys) {
 		u64 orig_pa = 0;
@@ -2339,7 +2346,7 @@ int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 		}
 		pdb_sys = (target >= 2u);
 		pdb_pa = ((u64)pdb[1] << 32) | (u64)(pdb[0] & ~0xfffu);
-		if (!pdb_pa) {
+		if (!mdev_pdb_is_set(pdb[0], pdb[1])) {
 			if ((u32)atomic_read(&m->va_tlb_gen) != gen)
 				continue;
 			return -ENOENT;
@@ -2447,7 +2454,7 @@ void mdev_mark_va_path_dirty(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 		return;
 	pdb_sys = (target >= 2u);
 	pdb_pa = ((u64)pdb[1] << 32) | (u64)(pdb[0] & ~0xfffu);
-	if (!pdb_pa)
+	if (!mdev_pdb_is_set(pdb[0], pdb[1]))
 		return;
 	if (pdb_sys) {
 		u64 orig_pa = 0;
