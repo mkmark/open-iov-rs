@@ -86,6 +86,7 @@ jobs:
             kmod/mdev_ce.c \
             kmod/mdev_rpc.c \
             kmod/mdev_bar.c \
+            kmod/mdev_host.c \
             kmod/vgpu_rs_ce_shadow.c \
             kmod/vgpu_rs_kmod.h \
             kmod/vgpu_rs_mdev_internal.h \

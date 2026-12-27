@@ -155,6 +155,15 @@ void mdev_init_pci_cfg(struct vgpu_rs_mdev *m)
 		cfg[0x8a] = 0x04;
 		cfg[0x8b] = 0x01;
 	}
+
+	if (m->host) {
+		/* The kernel would program an MSI-X table through its own mapping of BAR0,
+		 * which nothing traps: offer MSI only. 64-bit BAR0, as BAR1 of the GPU
+		 * backs it. No INTx: there is no pin to route. */
+		cfg[0x49] = 0x78;
+		cfg[0x10] = 0x0c;
+		cfg[0x3d] = 0x00;
+	}
 }
 
 static u8 mdev_cfg_byte_wmask(bool is_v3, bool is_zero_fb, loff_t pos)
@@ -1420,6 +1429,33 @@ void mdev_db_work_stop(struct vgpu_rs_mdev *m)
 	wake_up_all(&m->db_done_wq);
 }
 
+/* Guest tokens of the channels whose GP_PUT moved since the last doorbell of them. */
+u32 mdev_advanced_tokens(struct vgpu_rs_mdev *m, u32 *toks, u32 max)
+{
+	u32 ci, n = 0u;
+
+	mutex_lock(&m->chan_lock);
+	for (ci = 0; ci < m->chan_hi_water && n < max; ci++) {
+		const struct vgpu_guest_chan *ch = &m->chans[ci];
+		u64 at[2] = { ch->userd_active ? ch->userd_active : ch->userd_base,
+			      ch->userd_active ? 0ULL : ch->userd_alt };
+		u32 k, put;
+
+		if (!ch->active || !ch->token_bound)
+			continue;
+		for (k = 0; k < ARRAY_SIZE(at); k++) {
+			if (at[k] && !mdev_guest_mem_rw(m, at[k] + 0x8cu, ch->userd_is_sys,
+							&put, 4, false) &&
+			    put != ch->last_gp_put) {
+				toks[n++] = ch->guest_token;
+				break;
+			}
+		}
+	}
+	mutex_unlock(&m->chan_lock);
+	return n;
+}
+
 /* Have a worker ring, see VGPU_DB_WAIT_MS. A doorbell that is still queued for the
  * same channel covers this one: the handler reads GP_PUT when it starts. */
 static void mdev_queue_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 tok)
@@ -1429,6 +1465,10 @@ static void mdev_queue_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 tok)
 	u64 req = 0;
 	u32 k;
 
+	if (!mdev_may_sleep(m)) {
+		mdev_host_kick_doorbell(m);
+		return;
+	}
 	spin_lock(&m->db_slot_lock);
 	stop = m->db_work_stop;
 	for (k = 0; !stop && k < ARRAY_SIZE(m->db_slots); k++) {
@@ -1471,6 +1511,11 @@ static void mdev_queue_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 tok)
 	spin_unlock(&m->db_slot_lock);
 }
 
+void mdev_ring_doorbell(struct vgpu_rs_mdev *m, u32 guest_tok)
+{
+	mdev_queue_doorbell(m, 0x00bb0090u, guest_tok);
+}
+
 static bool mdev_mmu_inval_covered(struct vgpu_rs_mdev *m, int req)
 {
 	return atomic_read_acquire(&m->mmu_inval_done) - req >= 0;
@@ -1484,6 +1529,12 @@ static void mdev_queue_mmu_inval(struct vgpu_rs_mdev *m)
 	bool stop;
 	int req = 0;
 
+	if (!mdev_may_sleep(m)) {
+		/* The host share outlives every caller, so db_work_stop is not set. */
+		atomic_inc(&m->mmu_inval_req);
+		queue_work(vgpu_db_wq, &m->mmu_inval_work);
+		return;
+	}
 	spin_lock(&m->db_slot_lock);
 	stop = m->db_work_stop;
 	if (!stop) {
@@ -1538,7 +1589,10 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		m->xp_cya1_init = true;
 		return;
 	}
-	if (count == 4 && off == 0x00001704u) {
+	if (!mdev_may_sleep(m) && count == 4 && (off == 0x00001704u || off == 0x00100cb8u)) {
+		mdev_bar1_mark_dirty(m);
+		mdev_queue_mmu_inval(m);
+	} else if (count == 4 && off == 0x00001704u) {
 		u32 bval = get_unaligned_le32(src);
 		if ((bval & 0x80000000u) && mdev_doorbell_enter(m)) {
 			mdev_bar1_mark_dirty(m);
@@ -1546,7 +1600,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 			mdev_doorbell_exit(m);
 		}
 	}
-	if (count == 4 && off == 0x00100cb8u) {
+	if (mdev_may_sleep(m) && count == 4 && off == 0x00100cb8u) {
 		if (mdev_doorbell_enter(m)) {
 			(void)mdev_sync_bar1_hw(m);
 			mdev_doorbell_exit(m);
@@ -1595,7 +1649,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		case VGPU_TRAP_BOOTER_UNLOADED:
 			pr_info("vgpu_rs[vm%u]: guest Booter Unload -> cold reset\n", m->vm_id);
 			wake_up_interruptible(&m->gsp_wq);
-			if (m->gsp_thread)
+			if (m->gsp_thread && mdev_may_sleep(m))
 				(void)wait_event_timeout(m->reset_wq,
 							 READ_ONCE(m->reset_done_gen) >= reset_gen,
 							 msecs_to_jiffies(5000));

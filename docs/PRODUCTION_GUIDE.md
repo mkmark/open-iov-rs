@@ -58,6 +58,33 @@ Operator guide for building, deploying, verifying, and operating **`open-iov-lab
 
 > **Hardware-verified baseline (RTX 3090, `570.144`, Proxmox Linux 7.0):** Up to **4 concurrent KVM VMs** (`pci-4g` × 4, `16 GiB` disjoint VRAM) and **2 concurrent VMs** (`pci-8g` × 2) running heterogeneous workloads simultaneously — **CUDA 3D 4×SSAA Raytracer** (`1,661 FPS`) + **cuBLAS Tensor Cores** (`140.7 TF`), **Google Chrome WebGL 2.0**, **Vulkan 1.4.303** (`211.2 GB/s`, `0` errs) + **OpenGL 4.6** (`19,050 FPS`), and **NVENC 13.0** + **3-Process CUDA** + **128 MiB Pinned PCIe DMA** (`24.13 GB/s`) — with **0 Xids**, **0 MMU faults**, **0 IOMMU faults**, **5/5 live adversarial isolation tests passing**, **97.7%–101.0% of direct VFIO passthrough compute/bandwidth/DMA performance**, and clean `WPR2_HI=0x00000000` teardown.
 
+### Host share
+
+**Experimental: tested with a simulated GPU and a mock driver, never on real hardware or with the real `nvidia.ko`.**
+
+`host_vram_mb=N` (even, at least 1024; default 0, off) reserves `N` MiB of VRAM for the host. The module adds a virtual PCI device, usually `8000:00:00.0`, to which the host's unmodified `nvidia.ko` binds. This share is a client like a VM: it takes one VM ID, one BAR1 slot and one VRAM slice, and it passes through the same page-table mirrors, Copy Engine scans and RPC checks.
+
+| Topic | Detail |
+| :--- | :--- |
+| **Requirements** | `x86_64`; Linux `>= 6.18` with `KPROBES`, `IRQ_MSI_LIB` and `PREEMPT_COUNT`; Turing, Ampere or Ada; resizable BAR with a BAR1 of at least 4 GiB. Otherwise the module loads without the share, or refuses the parameter, and says why in `dmesg` |
+| **Host driver** | The RPC versions the module knows are `570.144` and the R620 branch. Others may fail to initialize |
+| **Limits** | Compute and rendering only, no display output. The driver sees a BAR1 of 128 MiB |
+| **Register access** | The module places kprobes on the six `osDevReadReg*` and `osDevWriteReg*` functions of `nvidia.ko`. Other GPUs that use the same driver keep working, but each of their register accesses through these functions costs a trap |
+| **Doorbells** | A kernel thread polls for doorbells from user space, every 10 to 20 us while busy and up to 1 ms when idle. It uses some CPU time all the time |
+| **Security** | The share protects VMs from mistakes of the host driver. It is no boundary against the host kernel, which can access all of the GPU anyway |
+
+```bash
+sudo ./scripts/vgpu-rs-ctl.sh load 0000:81:00.0 host_vram_mb=2048
+sudo modprobe nvidia          # if it is not loaded already
+nvidia-smi
+
+# Before unloading, stop everything that uses the share, then unbind it
+echo 8000:00:00.0 | sudo tee /sys/bus/pci/drivers/nvidia/unbind
+sudo ./scripts/vgpu-rs-ctl.sh unload 0000:81:00.0
+```
+
+While the driver is bound, `rmmod vgpu_rs` is refused.
+
 ---
 
 ## 3. Formal Verification Boundary & Proof Counts

@@ -104,7 +104,7 @@ static int guest_q_rw(struct vgpu_rs_mdev *m, u64 q_off, void *buf,
 		if (pte_idx >= m->q_pte_count)
 			return -ERANGE;
 		gpa = (m->q_ptes[pte_idx] & ~0xfffULL) + pg_off;
-		rc = vfio_dma_rw(&m->vdev, gpa, p + done, chunk, write);
+		rc = mdev_mem_rw(m, gpa, p + done, chunk, write);
 		if (rc)
 			return rc;
 		done += chunk;
@@ -588,7 +588,7 @@ static int r620_read_args(struct vgpu_rs_mdev *m, u64 gsp_args_gpa, struct gsprm
 	u8 raw[VGPU_R620_ARGS_LEN];
 	int rc;
 
-	rc = vfio_dma_rw(&m->vdev, gsp_args_gpa, raw, sizeof(raw), false);
+	rc = mdev_mem_rw(m, gsp_args_gpa, raw, sizeof(raw), false);
 	if (rc)
 		return rc;
 	rc = vgpu_r620_parse_args(raw, sizeof(raw), &qa);
@@ -647,7 +647,7 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 	if (is_gb202_cot) {
 		u8 fmc_boot_params[80];
 		u64 libos_gpa = 0;
-		rc = vfio_dma_rw(&m->vdev, rmargs_gpa, fmc_boot_params,
+		rc = mdev_mem_rw(m, rmargs_gpa, fmc_boot_params,
 				 sizeof(fmc_boot_params), false);
 		if (rc) {
 			pr_err("vgpu_rs[vm%u]: GB202 GSP_FMC_BOOT_PARAMS read failed gpa=0x%llx rc=%d\n",
@@ -670,7 +670,7 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 	if (!regions)
 		return -ENOMEM;
 
-	rc = vfio_dma_rw(&m->vdev, rmargs_gpa, regions,
+	rc = mdev_mem_rw(m, rmargs_gpa, regions,
 			 GSPRM_MAX_LIBOS_REGIONS * sizeof(*regions), false);
 	if (rc) {
 		pr_err("vgpu_rs[vm%u]: libos regions read failed gpa=0x%llx rc=%d\n",
@@ -700,7 +700,7 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 		return rc;
 	m->q_r620 = rc == 1;
 	if (!m->q_r620) {
-		rc = vfio_dma_rw(&m->vdev, gsp_args_gpa, &mq, sizeof(mq), false);
+		rc = mdev_mem_rw(m, gsp_args_gpa, &mq, sizeof(mq), false);
 		if (rc)
 			return rc;
 	}
@@ -716,7 +716,7 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 	if (!m->q_ptes)
 		return -ENOMEM;
 
-	rc = vfio_dma_rw(&m->vdev, mq.shared_mem_pa, m->q_ptes,
+	rc = mdev_mem_rw(m, mq.shared_mem_pa, m->q_ptes,
 			 mq.pte_count * sizeof(u64), false);
 	if (rc) {
 		kfree(m->q_ptes);
@@ -1329,10 +1329,15 @@ static uint32_t mdev_rpc_update_bar_pde_checked_cb(void *vctx, uint32_t bar_type
 	if (bar_type == 1u) {
 		spin_lock_irqsave(&m->bar_root_lock, rflags);
 		m->bar2_pd3e = entry;
+		/* The host reaches BAR2 through its BAR1 slot. A reset revoked that. */
+		if (m->host && entry)
+			m->bar1_revoked = false;
 		m->bar_root_epoch++;
 		atomic_inc(&m->bar_tlb_gen);
 		atomic_inc(&m->va_tlb_gen);
 		spin_unlock_irqrestore(&m->bar_root_lock, rflags);
+		if (m->host)
+			mdev_bar1_mark_dirty(m);
 		/* Opportunistic BAR1 sync must not fail an already-applied BAR2 update. */
 		(void)mdev_sync_bar1_hw(m);
 		return 1u;
@@ -2944,7 +2949,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		.handle_prefix = m->handle_prefix,
 		.slice_base = m->slice.base,
 		.slice_size = m->slice.size,
-		.guest_bar1_bytes = VGPU_MDEV_BAR1_SIZE,
+		.guest_bar1_bytes = mdev_bar1_size(m),
 		.rusd_dma = (u64)d->rusd_dma,
 		.has_rusd = d->rusd_va ? 1u : 0u,
 		.profile_id = d && d->chip_detected ? d->chip.profile_id : VGPU_PROFILE_NONE,

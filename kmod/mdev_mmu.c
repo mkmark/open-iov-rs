@@ -73,14 +73,14 @@ static int mdev_meta_pin_acquire(struct vgpu_rs_mdev *m, u64 gpa,
 		mutex_unlock(&m->pin_lock);
 		return -ENOMEM;
 	}
-	rc = vfio_pin_pages(&m->vdev, iova, 1, IOMMU_READ, &pg);
+	rc = mdev_mem_pin(m, iova, 1, IOMMU_READ, &pg);
 	if (rc != 1 || !pg) {
 		kfree(me);
 		mutex_unlock(&m->pin_lock);
 		return rc < 0 ? rc : -EFAULT;
 	}
 	if (PageReserved(pg) || is_zone_device_page(pg)) {
-		vfio_unpin_pages(&m->vdev, iova, 1);
+		mdev_mem_unpin(m, iova, 1);
 		kfree(me);
 		mutex_unlock(&m->pin_lock);
 		return -EOPNOTSUPP;
@@ -113,7 +113,7 @@ static void mdev_meta_pin_release(struct vgpu_rs_mdev *m, u64 gpa)
 				mdev_meta_pin_rb_erase_locked(m, me);
 				hlist_del(&me->hnode);
 				list_del(&me->lnode);
-				vfio_unpin_pages(&m->vdev, me->iova, 1);
+				mdev_mem_unpin(m, me->iova, 1);
 				kfree(me);
 				if (m->meta_pin_count > 0u)
 					m->meta_pin_count--;
@@ -2480,6 +2480,9 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 
 		if (atomic_read(&m->open_count) <= 0)
 			return -ENODEV;
+		/* No lookup needed, and callers may be atomic. */
+		if (m->host)
+			return mdev_mem_rw(m, pa, buf, len, write);
 		/* Fast path: already-pinned guest SYSMEM access via kmap_local_page
 		 * (covers 2 MiB runs, 0FB var_run RB-tree spans, 4 KiB pins, and
 		 * read-only meta_pin PT pages) — avoids ~20 us vfio_dma_rw overhead. */
@@ -2537,14 +2540,16 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 				continue;
 			}
 			mutex_unlock(&m->pin_lock);
-			return vfio_dma_rw(&m->vdev, cur, (u8 *)buf + done, len - done, write);
+			return mdev_mem_rw(m, cur, (u8 *)buf + done, len - done, write);
 		}
 		return 0;
 	}
 	if (mdev_is_zero_fb(m))
 		return -EINVAL;
+	/* The heap lookup sleeps. The host share keeps its slice while anyone can call. */
 	if (!vgpu_range_ok(pa, (u64)len, m->slice.size) ||
-	    !mdev_fbheap_in_slice(d, &m->slice, m->slice.base + pa, len))
+	    (mdev_may_sleep(m) &&
+	     !mdev_fbheap_in_slice(d, &m->slice, m->slice.base + pa, len)))
 		return -ERANGE;
 	/* Protect EVERY active channel's inst+0x200..0x207 PDB across arbitrary overlaps (Astra #6). */
 	{
@@ -2927,7 +2932,7 @@ u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m)
 		for (j = 0; j < 256u; j++) {
 			u64 pte = 0, cand_pd2, e1 = 0, pd1 = 0, e0 = 0, pd0 = 0, tmp = 0;
 			u64 pd0_0[2] = { 0, 0 }, pd0_last[2] = { 0, 0 };
-			u64 last_idx = 127ULL;
+			u64 last_idx = (mdev_bar1_size(m) >> 21) - 1ULL;
 			if (mdev_guest_mem_rw(m, b2_pt + (u64)j * 8ULL, false, &pte, 8, false))
 				continue;
 			if (!(pte & 1ULL) || ((pte >> 1) & 3ULL) != 0ULL)
@@ -3740,6 +3745,55 @@ static void mdev_bar1_note_2m_cb(void *ctx, uint64_t gpa)
 		c->m->bar1_new_2m_pa[c->new_2m_cnt++] = gpa;
 }
 
+/* Copy the first `slots` PD0 entries below the BAR root `pd3e` (GMMU v2). Entries stay
+ * zero where the guest has no table yet. */
+static int mdev_host_read_pd0(struct vgpu_rs_mdev *m, u64 pd3e, u64 *pd0, u32 slots)
+{
+	u64 e = pd3e, pa = 0;
+	u32 lvl, tag;
+
+	memset(pd0, 0, (size_t)slots * 16u);
+	for (lvl = 0; lvl < 3u; lvl++) {
+		tag = e ? vgpu_gmmu_decode_pde_v1(e, 0u, &pa) : 0u;
+		if (tag < 2u)
+			return 0;
+		if (tag == 2u) {
+			set_bit(vgpu_pt_map_bit(pa), m->bar1_pt_bloom);
+			if (lvl == 2u)
+				set_bit(vgpu_pt_map_bit(pa), m->pt_page_bloom);
+		}
+		if (lvl == 2u)
+			return mdev_guest_mem_rw(m, pa, tag == 3u, pd0, (size_t)slots * 16u, false);
+		if (mdev_guest_mem_rw(m, pa, tag == 3u, &e, 8, false))
+			return -EIO;
+	}
+	return 0;
+}
+
+/* The slot of the host share holds BAR1, BAR3 (which RM calls BAR2) and BAR0 in a row. */
+static int mdev_host_fill_pd0(struct vgpu_rs_mdev *m, const struct vgpu_bar1_slot *bslot,
+			      u64 bar1_pd3e, u64 *g_pd0)
+{
+	unsigned long rflags;
+	u64 bar2_pd3e;
+	u32 k;
+
+	spin_lock_irqsave(&m->bar_root_lock, rflags);
+	bar2_pd3e = m->bar2_pd3e;
+	spin_unlock_irqrestore(&m->bar_root_lock, rflags);
+	if (mdev_host_read_pd0(m, bar1_pd3e, g_pd0, VGPU_HOST_BAR1_SLOTS) ||
+	    mdev_host_read_pd0(m, bar2_pd3e, g_pd0 + VGPU_HOST_BAR1_SLOTS * 2u,
+			       VGPU_HOST_BAR3_SLOTS))
+		return -EIO;
+	/* A revoke clears these, and leaves the slot marked as not synced. */
+	for (k = 0; k < VGPU_HOST_BAR0_SLOTS; k++) {
+		m->bar1_pd0_cache[(VGPU_HOST_GUEST_SLOTS + k) * 2u] = 0ULL;
+		m->bar1_pd0_cache[(VGPU_HOST_GUEST_SLOTS + k) * 2u + 1u] =
+			mdev_host_bar0_pde(bslot, k);
+	}
+	return 0;
+}
+
 static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 				    const struct vgpu_bar1_slot *bslot,
 				    u64 *g_pd0)
@@ -3773,6 +3827,13 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	spin_unlock_irqrestore(&m->bar1_sync_lock, bflags);
 
 	pd3e = mdev_ensure_bar1_pd3e(m);
+	if (m->host) {
+		if (mdev_host_fill_pd0(m, bslot, pd3e, g_pd0)) {
+			(void)mdev_revoke_bar1_hw_locked(m, bslot);
+			return -EIO;
+		}
+		goto mirror;
+	}
 	if (mdev_is_v3(m)) {
 		u64 pd3_pa = 0, e3 = 0;
 		u32 tag3 = pd3e ? vgpu_gmmu_decode_pde_v3(pd3e, 0u, &pd3_pa) : 0u;
@@ -3829,6 +3890,7 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 		set_bit(vgpu_pt_map_bit(pd0_pa), m->bar1_pt_bloom);
 	}
 
+mirror:
 	cb_ctx.m = m;
 	bitmap_zero(m->bar1_new_4k_map, m->slice.size >> 12);
 	cb_ctx.new_2m_cnt = 0u;
@@ -3862,7 +3924,8 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 							   m->bar1_scratch, &mstats);
 		} else {
 			m_rc = vgpu_bar1_mirror_pd0_v1(&mops, m->slice.base, m->slice.size,
-						       g_pd0, bslot->pd0_slots,
+						       g_pd0, m->host ? VGPU_HOST_GUEST_SLOTS
+								      : bslot->pd0_slots,
 						       bslot->pt_small_pa, bslot->pt_big_pa,
 						       bslot->pt_big_stride,
 						       m->inst_snap, inst_cnt,
@@ -3952,7 +4015,7 @@ int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry)
 	unsigned long rflags;
 	int rc = 0;
 
-	if (entry != 0ULL && has_hw) {
+	if ((entry != 0ULL || m->host) && has_hw) {
 		g_pd0 = kmalloc((size_t)bslot.pd0_bytes, GFP_KERNEL);
 		rc = mdev_bar1_map_alloc(m);
 		if (!g_pd0 || rc) {
@@ -3965,7 +4028,8 @@ int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry)
 	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	m->bar1_pd3e = entry;
 	m->bar1_pd3e_from_base = false;
-	m->bar1_revoked = (entry == 0ULL);
+	/* Without BAR1 the slot of the host still serves BAR0 and BAR3. */
+	m->bar1_revoked = (entry == 0ULL && !m->host);
 	m->bar_root_epoch++;
 	atomic_inc(&m->bar_tlb_gen);
 	atomic_inc(&m->va_tlb_gen);
@@ -3973,7 +4037,7 @@ int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry)
 	mdev_bar1_mark_dirty(m);
 
 	if (has_hw) {
-		if (entry == 0ULL) {
+		if (entry == 0ULL && !m->host) {
 			rc = mdev_revoke_bar1_hw_locked(m, &bslot) ? 0 : -EIO;
 		} else {
 			rc = mdev_sync_bar1_hw_locked(m, &bslot, g_pd0);

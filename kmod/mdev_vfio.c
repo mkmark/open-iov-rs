@@ -127,6 +127,10 @@ void mdev_inject_irq(struct vgpu_rs_mdev *m, u32 vector)
 	struct eventfd_ctx *efd = NULL;
 	u32 max_irqs = mdev_max_irqs(m);
 
+	if (m->host) {
+		mdev_host_inject_irq(m);
+		return;
+	}
 	spin_lock_irqsave(&m->irq_lock, flags);
 	if (m->msix_enabled) {
 		u32 target = (vector < max_irqs && m->msix_efds[vector]) ? vector : 0u;
@@ -239,7 +243,7 @@ bool mdev_hw_admitted_locked(struct vgpu_rs_mdev *m)
  * pin without losing Linux DMA-pin semantics (Astra R11/R12 #10).
  * Kernels < 6.13 lack an exported FOLL_PIN acquisition API for an arbitrary
  * struct page; fail closed instead of downgrading to an ordinary refcount. */
-static int mdev_acquire_drv_dma_pin(struct page *page)
+static int mdev_acquire_drv_dma_pin(struct vgpu_rs_mdev *m, struct page *page)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 	struct folio *folio;
@@ -247,10 +251,14 @@ static int mdev_acquire_drv_dma_pin(struct page *page)
 	if (!page || PageReserved(page) || is_zone_device_page(page))
 		return -EOPNOTSUPP;
 	folio = page_folio(page);
+	/* mdev_host_mem_pin() took a plain reference: nothing pinned the page before. */
+	if (m->host)
+		return is_zero_folio(folio) ? -EOPNOTSUPP : folio_add_pins(folio, 1);
 	if (is_zero_folio(folio) || !folio_maybe_dma_pinned(folio))
 		return -EOPNOTSUPP;
 	return folio_add_pins(folio, 1);
 #else
+	(void)m;
 	(void)page;
 	return -EOPNOTSUPP;
 #endif
@@ -480,7 +488,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		list_del(&pe->lnode);
 		dma_unmap_page(&d->pdev->dev, pe->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
 		mdev_release_drv_dma_pin(pe->page);
-		vfio_unpin_pages(&m->vdev, pe->iova, 1);
+		mdev_mem_unpin(m, pe->iova, 1);
 		kfree(pe);
 	}
 	m->pin_rb = RB_ROOT;
@@ -499,7 +507,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 			mdev_release_drv_dma_pins(re->pages, re->npages);
 		while (off < re->npages) {
 			u32 step = min_t(u32, re->npages - off, 512u);
-			vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+			mdev_mem_unpin(m, re->iova + ((u64)off << 12), step);
 			off += step;
 		}
 		kvfree(re->pages);
@@ -519,7 +527,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		rb_erase(&me->rb, &m->meta_pin_rb);
 		hlist_del(&me->hnode);
 		list_del(&me->lnode);
-		vfio_unpin_pages(&m->vdev, me->iova, 1);
+		mdev_mem_unpin(m, me->iova, 1);
 		kfree(me);
 	}
 	m->meta_pin_rb = RB_ROOT;
@@ -903,6 +911,7 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 	 * unrelated channel buffers), when overlapping an existing run_rb span, or
 	 * when overlapping an active VFIO unmap invalidation window (Astra R8 #10). */
 	if (!mdev_is_zero_fb(m) &&
+	    (!m->host || mdev_host_one_mapping(m, base2m, 2ULL << 20)) &&
 	    m->run_fail[(base2m >> 21) & (ARRAY_SIZE(m->run_fail) - 1u)] != (base2m | 1ULL) &&
 	    !mdev_run_rb_overlaps_locked(m, base2m, base2m + (2ULL << 20)) &&
 	    !(m->unmap_inval_active &&
@@ -913,10 +922,10 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 
 		if (pages) {
 			while (pinned < 512u) {
-				rc = vfio_pin_pages(&m->vdev, base2m + ((u64)pinned << 12),
-						    512u - pinned,
-						    IOMMU_READ | IOMMU_WRITE,
-						    pages + pinned);
+				rc = mdev_mem_pin(m, base2m + ((u64)pinned << 12),
+						  512u - pinned,
+						  IOMMU_READ | IOMMU_WRITE,
+						  pages + pinned);
 				if (rc <= 0)
 					break;
 				pinned += (u32)rc;
@@ -925,7 +934,7 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 				u32 drv_pinned = 0;
 
 				while (drv_pinned < 512u) {
-					if (mdev_acquire_drv_dma_pin(pages[drv_pinned]) != 0)
+					if (mdev_acquire_drv_dma_pin(m, pages[drv_pinned]) != 0)
 						break;
 					drv_pinned++;
 				}
@@ -975,28 +984,28 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 					mdev_release_drv_dma_pins(pages, drv_pinned);
 			}
 			if (pinned > 0)
-				vfio_unpin_pages(&m->vdev, base2m, pinned);
+				mdev_mem_unpin(m, base2m, pinned);
 			kfree(pages);
 			atomic64_inc(&m->prof_large_sys_fallback);
 		}
 	}
 
 	/* Slow path B: 4 KiB single-page fallback (e.g. near guest MMIO holes) */
-	rc = vfio_pin_pages(&m->vdev, iova, 1, IOMMU_READ | IOMMU_WRITE, &pg);
+	rc = mdev_mem_pin(m, iova, 1, IOMMU_READ | IOMMU_WRITE, &pg);
 	if (rc != 1 || !pg) {
 		mutex_unlock(&m->pin_lock);
 		return rc < 0 ? rc : -EFAULT;
 	}
-	rc = mdev_acquire_drv_dma_pin(pg);
+	rc = mdev_acquire_drv_dma_pin(m, pg);
 	if (rc) {
-		vfio_unpin_pages(&m->vdev, iova, 1);
+		mdev_mem_unpin(m, iova, 1);
 		mutex_unlock(&m->pin_lock);
 		return rc;
 	}
 	dma = dma_map_page(&d->pdev->dev, pg, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
 	if (dma_mapping_error(&d->pdev->dev, dma)) {
 		mdev_release_drv_dma_pin(pg);
-		vfio_unpin_pages(&m->vdev, iova, 1);
+		mdev_mem_unpin(m, iova, 1);
 		mutex_unlock(&m->pin_lock);
 		return -EIO;
 	}
@@ -1004,7 +1013,7 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 	if (!pe) {
 		dma_unmap_page(&d->pdev->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
 		mdev_release_drv_dma_pin(pg);
-		vfio_unpin_pages(&m->vdev, iova, 1);
+		mdev_mem_unpin(m, iova, 1);
 		mutex_unlock(&m->pin_lock);
 		return -ENOMEM;
 	}
@@ -1294,6 +1303,9 @@ int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
 	    READ_ONCE(d->pf_fatal_reset) ||
 	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
 		return -ENODEV;
+	/* The host unmaps each mapping alone, which would take the whole run with it. */
+	if (m->host && !mdev_host_one_mapping(m, first_pg, span_bytes))
+		return -EAGAIN;
 
 	mutex_lock(&m->pin_lock);
 	if (m->unmap_inval_active &&
@@ -1331,8 +1343,8 @@ int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
 	}
 	while (pinned < npages) {
 		u32 step = min_t(u32, npages - pinned, 512u);
-		rc = vfio_pin_pages(&m->vdev, first_pg + ((u64)pinned << 12),
-				    step, IOMMU_READ | IOMMU_WRITE, pages + pinned);
+		rc = mdev_mem_pin(m, first_pg + ((u64)pinned << 12),
+				  step, IOMMU_READ | IOMMU_WRITE, pages + pinned);
 		if (rc <= 0)
 			break;
 		pinned += (u32)rc;
@@ -1340,7 +1352,7 @@ int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
 	if (pinned != npages)
 		goto err_unpin;
 	while (drv_pinned < npages) {
-		if (mdev_acquire_drv_dma_pin(pages[drv_pinned]) != 0)
+		if (mdev_acquire_drv_dma_pin(m, pages[drv_pinned]) != 0)
 			break;
 		drv_pinned++;
 	}
@@ -1395,7 +1407,7 @@ err_unpin:
 	off = 0u;
 	while (off < pinned) {
 		u32 step = min_t(u32, pinned - off, 512u);
-		vfio_unpin_pages(&m->vdev, first_pg + ((u64)off << 12), step);
+		mdev_mem_unpin(m, first_pg + ((u64)off << 12), step);
 		off += step;
 	}
 	kvfree(pages);
@@ -1463,7 +1475,7 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 			return -ENOMEM;
 		}
 		/* Copy existing guest bytes into coherent bounce buffer */
-		if (vfio_dma_rw(&m->vdev, gpa, ce->cpu, (size_t)size, false) != 0) {
+		if (mdev_mem_rw(m, gpa, ce->cpu, (size_t)size, false) != 0) {
 			u64 ce_dma = (u64)ce->dma;
 			mdev_free_contig_by_dma(m, ce_dma);
 			return -EIO;
@@ -1653,9 +1665,8 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	kfree(m->q_ptes);
 }
 
-static int vgpu_vfio_open(struct vfio_device *vdev)
+int mdev_client_open(struct vgpu_rs_mdev *m)
 {
-	struct vgpu_rs_mdev *m = container_of(vdev, struct vgpu_rs_mdev, vdev);
 	struct vgpu_rs_dev *d = m->parent;
 
 	mutex_lock(&m->chan_lock);
@@ -1726,11 +1737,16 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 			atomic_dec(&m->open_count);
 			return rc;
 		}
-		pr_info("vgpu_rs[vm%u]: VFIO open (slice=[0x%llx..0x%llx) %llu MiB)\n",
-			m->vm_id, m->slice.base, m->slice.base + m->slice.size,
+		pr_info("vgpu_rs[vm%u]: %s open (slice=[0x%llx..0x%llx) %llu MiB)\n",
+			m->vm_id, m->host ? "host share" : "VFIO", m->slice.base, m->slice.base + m->slice.size,
 			m->slice.size >> 20);
 	}
 	return 0;
+}
+
+static int vgpu_vfio_open(struct vfio_device *vdev)
+{
+	return mdev_client_open(container_of(vdev, struct vgpu_rs_mdev, vdev));
 }
 
 enum vgpu_vm_iso_result {
@@ -2375,10 +2391,10 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 		if (allow_dma_release) {
 			dma_unmap_page(&d->pdev->dev, pe->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
 			mdev_release_drv_dma_pin(pe->page);
-			vfio_unpin_pages(&m->vdev, pe->iova, 1);
+			mdev_mem_unpin(m, pe->iova, 1);
 			kfree(pe);
 		} else {
-			vfio_unpin_pages(&m->vdev, pe->iova, 1);
+			mdev_mem_unpin(m, pe->iova, 1);
 			discharged_pins++;
 			if (owner_ok)
 				mdev_quarantine_pin_entry(pe);
@@ -2404,7 +2420,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 				mdev_release_drv_dma_pins(re->pages, re->npages);
 			while (off < re->npages) {
 				u32 step = min_t(u32, re->npages - off, 512u);
-				vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+				mdev_mem_unpin(m, re->iova + ((u64)off << 12), step);
 				discharged_pins += step;
 				off += step;
 			}
@@ -2413,7 +2429,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 		} else {
 			while (off < re->npages) {
 				u32 step = min_t(u32, re->npages - off, 512u);
-				vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+				mdev_mem_unpin(m, re->iova + ((u64)off << 12), step);
 				discharged_pins += step;
 				off += step;
 			}
@@ -2444,7 +2460,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 		rb_erase(&me->rb, &m->meta_pin_rb);
 		hlist_del(&me->hnode);
 		list_del(&me->lnode);
-		vfio_unpin_pages(&m->vdev, me->iova, 1);
+		mdev_mem_unpin(m, me->iova, 1);
 		discharged_pins++;
 		kfree(me);
 		if (m->meta_pin_count > 0u)
@@ -2461,10 +2477,8 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	mutex_unlock(&m->chan_lock);
 }
 
-static void vgpu_vfio_close(struct vfio_device *vdev)
+void mdev_client_close(struct vgpu_rs_mdev *m)
 {
-	struct vgpu_rs_mdev *m = container_of(vdev, struct vgpu_rs_mdev, vdev);
-
 	if (atomic_dec_and_test(&m->open_count)) {
 		mutex_lock(&m->chan_lock);
 		WRITE_ONCE(m->rescan_work_stop, true);
@@ -2514,8 +2528,14 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 				atomic64_read(&m->prof_mmu_ops), atomic64_read(&m->prof_mmu_ns) / 1000000LL,
 				atomic64_read(&m->prof_large_sys_ok), atomic64_read(&m->prof_large_sys_fallback));
 		}
-		pr_info("vgpu_rs[vm%u]: VFIO close cleanly completed\n", m->vm_id);
+		pr_info("vgpu_rs[vm%u]: %s close cleanly completed\n", m->vm_id,
+			m->host ? "host share" : "VFIO");
 	}
+}
+
+static void vgpu_vfio_close(struct vfio_device *vdev)
+{
+	mdev_client_close(container_of(vdev, struct vgpu_rs_mdev, vdev));
 }
 
 static ssize_t vgpu_vfio_read(struct vfio_device *vdev, char __user *buf,
@@ -2968,9 +2988,31 @@ static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d)
 	}
 }
 
-static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
+/* Widen [*lo, *hi) to whole pins and runs. False if nothing in it is pinned. */
+bool mdev_pin_envelope(struct vgpu_rs_mdev *m, u64 *lo, u64 *hi)
 {
-	struct vgpu_rs_mdev *m = container_of(vdev, struct vgpu_rs_mdev, vdev);
+	const u64 a = *lo, b = *hi;
+	struct vgpu_pin_entry *pe;
+	struct vgpu_run_entry *re;
+	struct rb_node *n;
+	bool any;
+
+	mutex_lock(&m->pin_lock);
+	pe = mdev_pin_rb_first_overlap_locked(m, a, b);
+	any = pe || mdev_meta_pin_rb_first_overlap_locked(m, a, b);
+	for (re = mdev_run_rb_first_overlap_locked(m, a, b); re && re->iova < b;
+	     re = n ? rb_entry(n, struct vgpu_run_entry, rb) : NULL) {
+		any = true;
+		*lo = min(*lo, re->iova);
+		*hi = max(*hi, re->iova + ((u64)re->npages << 12));
+		n = rb_next(&re->rb);
+	}
+	mutex_unlock(&m->pin_lock);
+	return any;
+}
+
+void mdev_client_dma_unmap(struct vgpu_rs_mdev *m, u64 iova, u64 length)
+{
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_pin_entry *pe;
 	struct vgpu_meta_pin_entry *me;
@@ -3510,10 +3552,10 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			if (allow_dma_unmap) {
 				dma_unmap_page(&d->pdev->dev, pe->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
 				mdev_release_drv_dma_pin(pe->page);
-				vfio_unpin_pages(&m->vdev, pe->iova, 1);
+				mdev_mem_unpin(m, pe->iova, 1);
 				kfree(pe);
 			} else {
-				vfio_unpin_pages(&m->vdev, pe->iova, 1);
+				mdev_mem_unpin(m, pe->iova, 1);
 				if (owner_ok)
 					mdev_quarantine_pin_entry(pe);
 			}
@@ -3542,7 +3584,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 					mdev_release_drv_dma_pins(re->pages, re->npages);
 				while (off < re->npages) {
 					u32 step = min_t(u32, re->npages - off, 512u);
-					vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+					mdev_mem_unpin(m, re->iova + ((u64)off << 12), step);
 					off += step;
 				}
 				kvfree(re->pages);
@@ -3550,7 +3592,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			} else {
 				while (off < re->npages) {
 					u32 step = min_t(u32, re->npages - off, 512u);
-					vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+					mdev_mem_unpin(m, re->iova + ((u64)off << 12), step);
 					off += step;
 				}
 				if (owner_ok)
@@ -3587,7 +3629,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				rb_erase(&me->rb, &m->meta_pin_rb);
 				hlist_del(&me->hnode);
 				list_del(&me->lnode);
-				vfio_unpin_pages(&m->vdev, me->iova, 1);
+				mdev_mem_unpin(m, me->iova, 1);
 				kfree(me);
 				if (m->meta_pin_count > 0u)
 					m->meta_pin_count--;
@@ -3606,6 +3648,11 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	mutex_unlock(&m->chan_lock);
 	mutex_unlock(&m->unmap_lock);
 	wake_up_all(&m->alloc_wq);
+}
+
+static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
+{
+	mdev_client_dma_unmap(container_of(vdev, struct vgpu_rs_mdev, vdev), iova, length);
 }
 
 static int vgpu_vfio_mmap(struct vfio_device *vdev, struct vm_area_struct *vma)
@@ -3736,25 +3783,25 @@ static ssize_t vgpu_mdev_show_description(struct mdev_type *mtype, char *buf)
 			  td->vram_bytes >> 20, td->max_instances, chip);
 }
 
-static int vgpu_mdev_probe(struct mdev_device *mdev)
+/* Make a client of the GPU: a VM (`host` NULL) or the share of the host itself. It has
+ * its VM ID, VRAM slice and BAR1 slot and is on d->mdev_list, but nobody can open it. */
+struct vgpu_rs_mdev *mdev_client_create(struct vgpu_rs_dev *d, struct device *dev,
+					u64 vram_bytes, struct vgpu_host_share *host)
 {
-	struct vgpu_rs_dev *d = g_mdev_parent_dev;
-	struct vgpu_mdev_type_desc *td = find_type_desc(mdev->type);
 	struct vgpu_rs_mdev *m;
 	int rc;
 
 	if (!d || !d->gsp_booted || (!dev_is_zero_fb(d) && !d->fbheap) ||
 	    READ_ONCE(d->pf_fatal_reset) ||
 	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
-		return -ENODEV;
+		return ERR_PTR(-ENODEV);
 
-	m = vfio_alloc_device(vgpu_rs_mdev, vdev, &mdev->dev, &vgpu_rs_vfio_ops);
+	m = vfio_alloc_device(vgpu_rs_mdev, vdev, dev, &vgpu_rs_vfio_ops);
 	if (IS_ERR(m))
-		return PTR_ERR(m);
+		return m;
 
-	m->mdev = mdev;
 	m->parent = d;
-	m->type_desc = td;
+	m->host = host;
 	spin_lock_init(&m->bar0_lock);
 	spin_lock_init(&m->irq_lock);
 	spin_lock_init(&m->pdb_lock);
@@ -3901,11 +3948,11 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 		/* Allocate disjoint real VRAM slice via Verus-verified FbHeap! */
 		mutex_lock(&d->heap_lock);
 		rc = vgpu_fbheap_alloc_slice(d->fbheap, m->vm_id, m->generation,
-					     td->vram_bytes, &m->slice);
+					     vram_bytes, &m->slice);
 		mutex_unlock(&d->heap_lock);
 		if (rc != VGPU_OK) {
 			pr_err("vgpu_rs[vm%u]: Verus FbHeap alloc_slice(%llu MiB) FAILED rc=%d\n",
-			       m->vm_id, td->vram_bytes >> 20, rc);
+			       m->vm_id, vram_bytes >> 20, rc);
 			goto err_put;
 		}
 		m->slice_valid = true;
@@ -3917,7 +3964,6 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 		goto err_slice;
 
 	mdev_init_pci_cfg(m);
-	dev_set_drvdata(&mdev->dev, m);
 
 	/* Publish the fully initialized sibling into d->mdev_list BEFORE VFIO
 	 * registration, rejecting publication once pf_fatal_reset is latched, so
@@ -3933,25 +3979,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->in_mdev_list = true;
 	mutex_unlock(&d->mdev_lock);
 
-	rc = vfio_register_emulated_iommu_dev(&m->vdev);
-	if (rc) {
-		pr_err("vgpu_rs[vm%u]: vfio_register_emulated_iommu_dev FAILED rc=%d\n",
-		       m->vm_id, rc);
-		mutex_lock(&d->mdev_lock);
-		if (m->in_mdev_list) {
-			list_del(&m->list);
-			m->in_mdev_list = false;
-		}
-		mutex_unlock(&d->mdev_lock);
-		wait_event(d->drain_readers_wq, atomic_read(&m->drain_readers) == 0);
-		goto err_slice;
-	}
-	m->vfio_registered = true;
-
-	pr_info("vgpu_rs[vm%u]: created mdev %s type=%s real VRAM slice=[0x%llx..0x%llx) (%llu MiB)\n",
-		m->vm_id, dev_name(&mdev->dev), td->mtype.sysfs_name,
-		m->slice.base, m->slice.base + m->slice.size, m->slice.size >> 20);
-	return 0;
+	return m;
 
 err_slice:
 	if (m->slice_valid) {
@@ -3969,22 +3997,55 @@ err_put:
 		mutex_unlock(&d->mdev_lock);
 	}
 	vfio_put_device(&m->vdev);
-	return rc;
+	return ERR_PTR(rc);
+}
+
+static int vgpu_mdev_probe(struct mdev_device *mdev)
+{
+	struct vgpu_mdev_type_desc *td = find_type_desc(mdev->type);
+	struct vgpu_rs_mdev *m;
+	int rc;
+
+	m = mdev_client_create(g_mdev_parent_dev, &mdev->dev, td->vram_bytes, NULL);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	m->mdev = mdev;
+	WRITE_ONCE(m->type_desc, td);
+	dev_set_drvdata(&mdev->dev, m);
+
+	rc = vfio_register_emulated_iommu_dev(&m->vdev);
+	if (rc) {
+		pr_err("vgpu_rs[vm%u]: vfio_register_emulated_iommu_dev FAILED rc=%d\n",
+		       m->vm_id, rc);
+		dev_set_drvdata(&mdev->dev, NULL);
+		mdev_client_destroy(m);
+		return rc;
+	}
+	m->vfio_registered = true;
+
+	pr_info("vgpu_rs[vm%u]: created mdev %s type=%s real VRAM slice=[0x%llx..0x%llx) (%llu MiB)\n",
+		m->vm_id, dev_name(&mdev->dev), td->mtype.sysfs_name,
+		m->slice.base, m->slice.base + m->slice.size, m->slice.size >> 20);
+	return 0;
 }
 
 static void vgpu_mdev_remove(struct mdev_device *mdev)
 {
 	struct vgpu_rs_mdev *m = dev_get_drvdata(&mdev->dev);
-	struct vgpu_rs_dev *d;
 
 	if (!m)
 		return;
-	d = m->parent;
-
 	if (m->vfio_registered) {
 		vfio_unregister_group_dev(&m->vdev);
 		m->vfio_registered = false;
 	}
+	mdev_client_destroy(m);
+}
+
+/* Undo mdev_client_create() for a closed client: scrub and release all it had. */
+void mdev_client_destroy(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_rs_dev *d = m->parent;
 
 	mutex_lock(&d->mdev_lock);
 	if (m->in_mdev_list) {
@@ -4109,7 +4170,8 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 		     !list_empty(&m->contig_list));
 	mutex_unlock(&m->pin_lock);
 
-	pr_info("vgpu_rs[vm%u]: removed mdev %s cleanly\n", m->vm_id, dev_name(&mdev->dev));
+	pr_info("vgpu_rs[vm%u]: removed %s cleanly\n", m->vm_id,
+		m->host ? "host share" : dev_name(m->vdev.dev));
 	vfio_put_device(&m->vdev);
 }
 
@@ -4213,6 +4275,8 @@ int vgpu_rs_mdev_check_params(struct vgpu_rs_dev *d)
 		       slice_mb);
 		return -EINVAL;
 	}
+	if (vgpu_rs_host_check_params(d))
+		return -EINVAL;
 	BUILD_BUG_ON(VGPU_HOST_CHANNELS / 64u > VGPU_MDEV_MAX_VMS);
 	BUILD_BUG_ON(VGPU_MDEV_MAX_VMS > BITS_PER_LONG);
 	d->vm_channels = vm_channels;
@@ -4389,6 +4453,8 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 	if (slice_mb)
 		pr_info("vgpu_rs: mdev type %s x%u\n", g_custom_type_name,
 			g_mdev_types[VGPU_MDEV_NR_FIXED_TYPES].max_instances);
+	/* VMs work without it, so a failure does not fail the load. */
+	(void)vgpu_rs_host_start(d);
 	return 0;
 }
 
@@ -4397,6 +4463,7 @@ void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d)
 	if (!d)
 		return;
 	vgpu_fault_test_set_reclaim_cb(NULL, NULL);
+	vgpu_rs_host_stop();
 	/* Unregister mdev parent & driver FIRST so all mdev users drain.
 	 * Golden DMA disposal is deferred to vgpu_rs_mdev_release_golden() AFTER
 	 * run_teardown_if_needed() confirms WPR2_HI==0 & GSP halt (Astra R4 #11). */

@@ -151,7 +151,7 @@ Measured on bare-metal NVIDIA DGX Spark / MSI EdgeXpert (`10de:2e12`, Linux `7.0
 - Hosts with UEFI Secure Boot enabled require either disabling Secure Boot or signing `vgpu_rs.ko` with an enrolled MOK key.
 - No display output from guests (render and compute only; on GB10 headless desktops/games use VirtualGL `vglrun -d egl`).
 - On discrete GPUs (GA102/GB202), VRAM is split into fixed slices, not shared dynamically. On integrated GB10 (`000f:01:00.0`), never write `1` to `pci/.../remove` (no PCIe hotplug rescan).
-- The host cannot use the card while this module owns it.
+- The host cannot use the card while this module owns it, except through the experimental host share (`host_vram_mb=N`), which has been tested only against a simulated GPU. See [`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md#host-share).
 - Other GPU generations (pre-Turing Pascal/Volta, Hopper/datacenter, and post-`570.144` `GB206`/`GB207`) fail closed; sibling `TU10x`/`TU11x`, `GA10x`, `AD10x`, and `GB20x` SKUs beyond the 4 verified GPUs are experimental (see [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md)).
 
 **Help wanted:** if you try this on your own hardware, please open an issue with the result, whether it worked or not.
@@ -183,7 +183,7 @@ See [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the full modu
 - **`core/` (`vgpu-core`, `14.5k` LoC, Verus-verified, 100% live-wired):** `#![no_std]`, `#![forbid(unsafe_code)]` isolation primitives and state machines — `ArchProfile` (Turing, Ampere, Ada, Blackwell, GB10 `0FB`), `FbHeap` (disjoint VRAM slices past reserved regions, scrub & poison state machine, O(1) `in_slice_range_with_blocks`), GMMU v2/v3 leaf relocation & sanitization helpers, ReBAR/legacy BAR1 partitioning, host-owned CE shadow ring & precopy validator, `HandleMap` & `TokenMap`, RPC allowlist & mediation, and release/submission state machines.
 - **`hw/` (`vgpu-hw`, `24.0k` LoC, unverified Rust):** `#![no_std]`, `#![forbid(unsafe_code)]` — Turing direct Falcon PIO, GA102/AD102 Booter-Load, GB202 FSP-COT (`570.144`), and GB10/GB20B SEC2-COT-v2 (`580.178.04`) GSP-RM bring-up/teardown FSMs, WPR2/sysmem layout & ELF/FMC staging, R570/R580 RPC codec & mediator (`vgpu_mdev_handle_rpc_v2`), unified `GmmuFmt` V2/V3 VAS & BAR1 mirror engine, CE shadow scanner, and guest emulated BAR0/GSP model.
 - **`ffi/` (`vgpu-ffi`, `13.4k` LoC incl. Kani harnesses) + `staticlib/`:** `unsafe` C ABI (`include/vgpu_rs.h`, `176` `extern "C"` exports; `43` Kani harnesses covering `85/85` `TCB_SYMS` and `117/176` total exports), compiled with `panic=abort` into `kmod/vgpu_rs_rust.o_shipped` (`85` `TCB_SYMS` verified panic-free on `x86_64` and `aarch64`).
-- **`kmod/` (`vgpu_rs.ko`, `22.3k` LoC, unverified Linux C):** Linux VFIO-mdev kernel module (`vgpu_rs_kmod.c`, `mdev_vfio.c`, `mdev_mmu.c`, `mdev_ce.c`, `mdev_rpc.c`, `mdev_bar.c`, `vgpu_rs_ce_shadow.c`, `mdev_compat.c`) handling locking, VFIO pinning/unmap, DMA, PRAMIN, VAS fast-verify, and DKMS packaging (`kmod/Kbuild`, `kmod/dkms.conf`).
+- **`kmod/` (`vgpu_rs.ko`, `22.3k` LoC, unverified Linux C):** Linux VFIO-mdev kernel module (`vgpu_rs_kmod.c`, `mdev_vfio.c`, `mdev_mmu.c`, `mdev_ce.c`, `mdev_rpc.c`, `mdev_bar.c`, `mdev_host.c`, `vgpu_rs_ce_shadow.c`, `mdev_compat.c`) handling locking, VFIO pinning/unmap, DMA, PRAMIN, VAS fast-verify, and DKMS packaging (`kmod/Kbuild`, `kmod/dkms.conf`).
 
 See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the formal verification scope and trust boundary, [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md) for the full verified & experimental GPU list, [`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md) for deployment, DKMS packaging, QEMU/Proxmox attachment, and troubleshooting, and [`docs/WINDOWS_GUEST_BRINGUP.md`](docs/WINDOWS_GUEST_BRINGUP.md) for Windows guest setup.
 
@@ -230,6 +230,8 @@ Use [`scripts/vgpu-rs-ctl.sh`](scripts/vgpu-rs-ctl.sh) to build and manage eithe
 sudo ./scripts/vgpu-rs-ctl.sh load 0000:81:00.0
 #    For many small VMs on Ampere: up to 32 VMs, 64 channel IDs each, plus a pci-512m type
 #    sudo ./scripts/vgpu-rs-ctl.sh load 0000:81:00.0 vm_channels=64 slice_mb=512
+#    To keep 2 GiB of the GPU for the host's own nvidia.ko (experimental, see docs/PRODUCTION_GUIDE.md)
+#    sudo ./scripts/vgpu-rs-ctl.sh load 0000:81:00.0 host_vram_mb=2048
 
 # 4. Create an 8 GiB (or 4 GiB) mdev slice and print its sysfsdev path + Verus FbHeap slice
 sudo ./scripts/vgpu-rs-ctl.sh create 0000:81:00.0 8g

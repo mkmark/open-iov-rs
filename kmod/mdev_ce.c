@@ -991,7 +991,7 @@ static uint32_t mdev_ce_stage_sys_cb(void *vctx, uint64_t g_src_pa, uint64_t h_p
 	spre->data = kmalloc(len, GFP_KERNEL);
 	spre->old_data = NULL;
 	if (spre->data &&
-	    !vfio_dma_rw(&c->m->vdev, g_src_pa, spre->data, len, false) &&
+	    !mdev_mem_rw(c->m, g_src_pa, spre->data, len, false) &&
 	    mdev_ce_precopy_buf_valid(c->m, h_pa, spre->data, len, &spre->old_data)) {
 		spre->h_pa = h_pa;
 		spre->len = len;

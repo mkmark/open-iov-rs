@@ -238,8 +238,13 @@ struct vgpu_gpfifo_journal {
 	struct vgpu_gpfifo_batch b[VGPU_GPJ_BATCHES];
 };
 
+struct vgpu_host_share;
+
 struct vgpu_rs_mdev {
 	struct vfio_device vdev;
+	/* Set if this client is the host itself: its guest is the driver bound to a virtual
+	 * PCI function, its guest physical addresses are those of the host. NULL for a VM. */
+	struct vgpu_host_share *host;
 	struct mdev_device *mdev;
 	struct vgpu_rs_dev *parent;
 	struct list_head list;
@@ -838,7 +843,66 @@ struct vgpu_singleton_slot {
  * Cross-TU shared state & prototypes
  * ------------------------------------------------------------------------- */
 
+/* Defined in mdev_host.c: the share of the host itself */
+#define VGPU_HOST_BAR1_SIZE     (128ULL << 20)
+#define VGPU_HOST_BAR1_SLOTS    64u  /* its 2 MiB PD0 entries in the BAR1 slot */
+#define VGPU_HOST_BAR3_SLOTS    16u  /* those of the 32 MiB BAR3 behind it */
+#define VGPU_HOST_BAR0_SLOTS    8u   /* and of the 16 MiB BAR0 behind that */
+#define VGPU_HOST_GUEST_SLOTS   (VGPU_HOST_BAR1_SLOTS + VGPU_HOST_BAR3_SLOTS)
+int vgpu_rs_host_check_params(struct vgpu_rs_dev *d);
+int vgpu_rs_host_start(struct vgpu_rs_dev *d);
+void vgpu_rs_host_stop(void);
+void mdev_host_inject_irq(struct vgpu_rs_mdev *m);
+void mdev_host_kick_doorbell(struct vgpu_rs_mdev *m);
+bool mdev_host_one_mapping(struct vgpu_rs_mdev *m, u64 pa, u64 len);
+int mdev_host_mem_pin(struct vgpu_rs_mdev *m, u64 pa, int npage, struct page **pages);
+void mdev_host_mem_unpin(struct vgpu_rs_mdev *m, u64 pa, int npage);
+int mdev_host_mem_rw(struct vgpu_rs_mdev *m, u64 pa, void *buf, size_t len, bool write);
+u64 mdev_host_bar0_pde(const struct vgpu_bar1_slot *bslot, u32 slot);
+
+/* Memory of the guest: a VM's through VFIO, the host's own directly. */
+static inline int mdev_mem_pin(struct vgpu_rs_mdev *m, u64 iova, int npage, int prot,
+			       struct page **pages)
+{
+	return m->host ? mdev_host_mem_pin(m, iova, npage, pages)
+		       : vfio_pin_pages(&m->vdev, iova, npage, prot, pages);
+}
+
+static inline void mdev_mem_unpin(struct vgpu_rs_mdev *m, u64 iova, int npage)
+{
+	if (m->host)
+		mdev_host_mem_unpin(m, iova, npage);
+	else
+		vfio_unpin_pages(&m->vdev, iova, npage);
+}
+
+static inline int mdev_mem_rw(struct vgpu_rs_mdev *m, u64 iova, void *buf, size_t len,
+			      bool write)
+{
+	return m->host ? mdev_host_mem_rw(m, iova, buf, len, write)
+		       : vfio_dma_rw(&m->vdev, iova, buf, len, write);
+}
+
+/* A trapped access of a VM comes from its vCPU thread. The host driver may hold a
+ * spinlock or run in an interrupt. */
+static inline bool mdev_may_sleep(const struct vgpu_rs_mdev *m)
+{
+	return !m->host || preemptible();
+}
+
+static inline u64 mdev_bar1_size(const struct vgpu_rs_mdev *m)
+{
+	return m->host ? VGPU_HOST_BAR1_SIZE : VGPU_MDEV_BAR1_SIZE;
+}
+
 /* Defined in mdev_vfio.c */
+struct vgpu_rs_mdev *mdev_client_create(struct vgpu_rs_dev *d, struct device *dev,
+					u64 vram_bytes, struct vgpu_host_share *host);
+int mdev_client_open(struct vgpu_rs_mdev *m);
+void mdev_client_close(struct vgpu_rs_mdev *m);
+void mdev_client_destroy(struct vgpu_rs_mdev *m);
+void mdev_client_dma_unmap(struct vgpu_rs_mdev *m, u64 iova, u64 length);
+bool mdev_pin_envelope(struct vgpu_rs_mdev *m, u64 *lo, u64 *hi);
 void mdev_inject_irq(struct vgpu_rs_mdev *m, u32 vector);
 bool mdev_hw_admitted_locked(struct vgpu_rs_mdev *m);
 int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
@@ -1022,6 +1086,8 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 void mdev_db_work_init(struct vgpu_rs_mdev *m);
 void mdev_db_work_start(struct vgpu_rs_mdev *m);
 void mdev_db_work_stop(struct vgpu_rs_mdev *m);
+void mdev_ring_doorbell(struct vgpu_rs_mdev *m, u32 guest_tok);
+u32 mdev_advanced_tokens(struct vgpu_rs_mdev *m, u32 *toks, u32 max);
 void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 				 void *buf, size_t count, bool write,
 				 atomic64_t *ops_cnt, atomic64_t *ns_cnt);

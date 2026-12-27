@@ -79,12 +79,15 @@ Commands:
       Build vgpu_rs_rust.o_shipped and/or vgpu_rs.ko.
       Respects KDIR if set in the environment.
 
-  load <bdf> [--unbind] [vm_channels=64|128] [slice_mb=N]
+  load <bdf> [--unbind] [vm_channels=64|128] [slice_mb=N] [host_vram_mb=N]
       Verify GPU driver binding (vfio-pci or unbound; pass --unbind to release
       another driver), perform PCI function reset, load vgpu_rs.ko with
       hazard_ack=1 boot_gsp=1, and verify mdev_supported_types appear.
       vm_channels=64 allows up to 32 VMs instead of 16 (Ampere only); each VM
       then gets 64 channel IDs instead of 128. slice_mb=512 adds a pci-512m type.
+      host_vram_mb=2048 gives the host itself 2 GiB of the GPU, as a virtual PCI
+      device for its own nvidia.ko (experimental, not tested on a GPU; compute
+      and rendering, no display output).
 
   create <bdf> <1g|2g|4g|8g|<N>m> [uuid]
       Create a pci-1g, pci-2g, pci-4g, pci-8g, or slice_mb mdev instance. Generates a UUID
@@ -338,7 +341,7 @@ cmd_load() {
             -*)
                 die "Unknown load option '$1'."
                 ;;
-            vm_channels=*|slice_mb=*)
+            vm_channels=*|slice_mb=*|host_vram_mb=*)
                 [[ "$1" =~ ^[a-z_]+=[0-9]+$ ]] || die "Invalid module parameter '$1' (expected a number)."
                 mod_params+=("$1")
                 ;;
@@ -353,7 +356,7 @@ cmd_load() {
         shift
     done
 
-    [[ -n "${raw_bdf}" ]] || die "Usage: vgpu-rs-ctl.sh load <bdf> [--unbind] [vm_channels=N] [slice_mb=N]"
+    [[ -n "${raw_bdf}" ]] || die "Usage: vgpu-rs-ctl.sh load <bdf> [--unbind] [vm_channels=N] [slice_mb=N] [host_vram_mb=N]"
     local bdf
     bdf="$(normalize_bdf "${raw_bdf}")"
     local pci_dev="/sys/bus/pci/devices/${bdf}"
@@ -689,6 +692,14 @@ cmd_unload() {
             cmd_remove "${u}"
         done
     fi
+
+    # The host share is a PCI bus below the GPU. The module stays loaded while a driver uses it.
+    local share
+    for share in "/sys/bus/pci/devices/${bdf}"/pci*/*:*:*.*; do
+        if [[ -L "${share}/driver" ]]; then
+            die "The host uses its share $(basename "${share}") through '$(basename "$(readlink -f "${share}/driver")")'. Stop the programs that use it, then unbind it: echo $(basename "${share}") > ${share}/driver/unbind"
+        fi
+    done
 
     local mark
     mark="$(dmesg_line_count)"

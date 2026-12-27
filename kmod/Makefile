@@ -258,7 +258,7 @@ rust-obj-check-negatives:
 	fi; \
 	echo "=== panic-never negative controls PASS (3/3: missing root, strong panic, weak undef) ==="
 
-MDEV_OBJS := mdev_compat.o mdev_vfio.o mdev_mmu.o mdev_ce.o mdev_rpc.o mdev_bar.o
+MDEV_OBJS := mdev_compat.o mdev_vfio.o mdev_mmu.o mdev_ce.o mdev_rpc.o mdev_bar.o mdev_host.o
 
 modules: rust-obj
 	rm -f vgpu_rs_kmod.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs.o vgpu_rs.ko
